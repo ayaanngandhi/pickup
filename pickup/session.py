@@ -62,7 +62,8 @@ def build_llm(cfg: Config) -> Llm:
         return EchoLlm()
     if cfg.llm.backend == "openai_compat":
         return ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model,
-                       cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history)
+                       cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
+                       headers=cfg.llm.headers)
     raise ValueError(f"unknown llm backend: {cfg.llm.backend!r}")
 
 

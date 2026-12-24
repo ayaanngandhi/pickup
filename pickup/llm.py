@@ -21,7 +21,8 @@ class Llm(ABC):
 
 class ChatLlm(Llm):
     def __init__(self, base_url: str, api_key: str, model: str, system: str = "",
-                 temperature: float = 0.4, max_history: int = 16, timeout: float = 60.0):
+                 temperature: float = 0.4, max_history: int = 16, timeout: float = 60.0,
+                 headers: dict[str, str] | None = None):
         if not api_key:
             raise LlmError("missing LLM API key (set the env var named by llm.api_key_env)")
         self.base_url = base_url.rstrip("/")
@@ -31,7 +32,13 @@ class ChatLlm(Llm):
         self.temperature = temperature
         self.max_history = max_history
         self.timeout = timeout
+        self.extra_headers = dict(headers or {})
         self.messages: list[dict[str, str]] = []
+
+    def _headers(self) -> dict[str, str]:
+        h = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        h.update(self.extra_headers)
+        return h
 
     def _url(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -47,7 +54,7 @@ class ChatLlm(Llm):
         self.messages.append({"role": "user", "content": text})
         payload = {"model": self.model, "messages": self._window(), "temperature": self.temperature}
         try:
-            r = requests.post(self._url(), headers={"Authorization": f"Bearer {self.api_key}"},
+            r = requests.post(self._url(), headers=self._headers(),
                               json=payload, timeout=self.timeout)
         except requests.RequestException as exc:
             raise LlmError(f"llm request failed: {exc}") from exc

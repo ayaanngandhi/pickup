@@ -61,6 +61,8 @@ class LlmConfig:
     )
     temperature: float = 0.4
     max_history: int = 16
+    # Extra request headers (some gateways want a session id or browser User-Agent).
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

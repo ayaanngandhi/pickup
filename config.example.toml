@@ -33,6 +33,11 @@ system = "You are Toby, an AI assistant on a live phone call on behalf of Ayaan.
 temperature = 0.4
 max_history = 16
 
+# opencode-go (the default gateway) needs a session id header and a browser-ish UA
+[llm.headers]
+"x-opencode-session" = "ses_pickup00000000000000000000000000"
+"User-Agent" = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+
 [tts]
 backend = "edge"                   # edge | silent
 voice = "en-IN-NeerjaNeural"       # hi-IN-SwaraNeural for Hindi

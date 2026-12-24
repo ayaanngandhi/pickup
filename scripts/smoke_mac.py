@@ -20,7 +20,8 @@ t0 = time.time()
 text = stt.transcribe(wav, cfg.audio.out_rate)  # 24 kHz wav straight in
 print(f"STT ok ({time.time()-t0:.2f}s):", repr(text))
 
-llm = ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model, cfg.llm.system)
+llm = ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model, cfg.llm.system,
+              headers=cfg.llm.headers)
 t0 = time.time()
 reply = llm.reply("Say hello in five words.")
 print(f"LLM ok ({time.time()-t0:.2f}s):", repr(reply))
