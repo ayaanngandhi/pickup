@@ -76,10 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let num = q("number"), !num.isEmpty {
                     var env: [String: String] = [:]
                     if let s = q("system"), !s.isEmpty { env["PICKUP_LLM_SYSTEM"] = s }
+                    if let g = q("greeting"), !g.isEmpty { env["PICKUP_CALL_GREETING"] = g }
                     runPickup(["call", num], env: env)
                 }
             case "watch":
                 toggleWatch()
+            case "mic-test":
+                runPickup(["mic-test"])
             case "selftest":
                 selfTest()
             default:

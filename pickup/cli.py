@@ -81,6 +81,37 @@ def _cmd_watch(args) -> int:
     return watch(cfg, once=args.once)
 
 
+def _cmd_mic_test(args) -> int:
+    """BlackHole loopback round-trip — checks mic TCC + loopback in one go."""
+    import time
+
+    import numpy as np
+    import sounddevice as sd
+
+    sr = 48000
+    dev_in = sd.query_devices(args.device, "input")["index"]
+    dev_out = sd.query_devices(args.device, "output")["index"]
+    out = sd.OutputStream(device=dev_out, channels=1, samplerate=sr, dtype="float32")
+    inp = sd.InputStream(device=dev_in, channels=1, samplerate=sr, dtype="float32", blocksize=1440)
+    out.start()
+    inp.start()
+    t = np.arange(int(sr * 1.0)) / sr
+    tone = (0.3 * np.sin(2 * np.pi * 440 * t)).astype("float32")
+    out.write(tone.reshape(-1, 1))
+    time.sleep(0.3)
+    rec = []
+    end = time.time() + 2.0
+    while time.time() < end:
+        x, _ = inp.read(4800)
+        rec.append(x[:, 0].copy())
+    rec = np.concatenate(rec)
+    print("mic-test %s peak %.3f rms %.3f" % (args.device, float(np.abs(rec).max()),
+                                               float(np.sqrt((rec ** 2).mean()))))
+    out.close()
+    inp.close()
+    return 0
+
+
 def _cmd_call(args) -> int:
     from .session import CallSession
     cfg = load_config(args.config)
@@ -124,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true", help="print current phone state and exit")
     w.add_argument("--interval", type=float, default=None)
     w.set_defaults(fn=_cmd_watch)
+
+    mt = sub.add_parser("mic-test", help="BlackHole loopback round-trip (checks mic TCC + loopback)")
+    mt.add_argument("--device", default="BlackHole 2ch")
+    mt.set_defaults(fn=_cmd_mic_test)
 
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")
