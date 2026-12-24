@@ -45,14 +45,15 @@ class ChatLlm(Llm):
             return self.base_url
         return self.base_url + "/chat/completions"
 
-    def _window(self) -> list[dict[str, str]]:
+    def _window(self, extra: dict[str, str] | None = None) -> list[dict[str, str]]:
         msgs = ([{"role": "system", "content": self.system}] if self.system else [])
-        tail = self.messages[-self.max_history:] if self.max_history else self.messages
+        history = self.messages + ([extra] if extra is not None else [])
+        tail = history[-self.max_history:] if self.max_history else history
         return msgs + tail
 
     def reply(self, text: str) -> str:
-        self.messages.append({"role": "user", "content": text})
-        payload = {"model": self.model, "messages": self._window(), "temperature": self.temperature}
+        user_msg = {"role": "user", "content": text}
+        payload = {"model": self.model, "messages": self._window(user_msg), "temperature": self.temperature}
         try:
             r = requests.post(self._url(), headers=self._headers(),
                               json=payload, timeout=self.timeout)
@@ -62,9 +63,12 @@ class ChatLlm(Llm):
             raise LlmError(f"llm {r.status_code}: {r.text[:300]}")
         try:
             content = r.json()["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, ValueError) as exc:
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
             raise LlmError(f"unexpected llm response: {r.text[:300]}") from exc
+        if content is None:
+            raise LlmError(f"empty llm response content: {r.text[:300]}")
         content = str(content).strip()
+        self.messages.append(user_msg)
         self.messages.append({"role": "assistant", "content": content})
         return content
 

@@ -22,18 +22,27 @@ while head <= #queue and seen < 700 do
     local desc = tostring(e:attributeValue("AXDescription") or "")
     local val = tostring(e:attributeValue("AXValue") or "")
     local ident = tostring(e:attributeValue("AXIdentifier") or "")
-    local s = (title .. " " .. desc):lower()
+    local lt = title:lower()
+    local ld = desc:lower()
+    local s = lt .. " " .. ld
     if role == "AXButton" then
-      if s ~= "" and not s:find("recentcall") then
-        if s == "accept" or s == "answer" or s == "decline"
+      if (lt ~= "" or ld ~= "") and not s:find("recentcall") then
+        if lt == "accept" or ld == "accept"
+           or lt == "answer" or ld == "answer"
+           or lt == "decline" or ld == "decline"
            or (s:find("accept") and s:find("call")) or (s:find("decline") and s:find("call")) then
           incoming = true
         end
-        if s == "end" or s == "end call" or s == "hang up" or s == "hangup" or s == "hangup call" or s == "leave" then
+        if lt == "end" or ld == "end"
+           or lt == "end call" or ld == "end call"
+           or lt == "hang up" or ld == "hang up"
+           or lt == "hangup" or ld == "hangup"
+           or lt == "hangup call" or ld == "hangup call"
+           or lt == "leave" or ld == "leave" then
           active = true
         end
-        if title == "Call" or desc == "call" then confirm = true end
-        if title == "Cancel" or desc == "cancel" then cancel = true end
+        if lt == "call" or ld == "call" then confirm = true end
+        if lt == "cancel" or ld == "cancel" then cancel = true end
       end
     elseif role == "AXStaticText" then
       local v = (val ~= "" and val) or title

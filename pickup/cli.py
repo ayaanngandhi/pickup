@@ -153,9 +153,9 @@ def _cmd_call(args) -> int:
     if args.manual:
         from .telephony import MacDialer
         session.dialer = MacDialer(manual=True)
-    greeting = args.greeting if args.greeting is not None else (cfg.call.greeting or None)
+    greeting = args.greeting if args.greeting is not None else cfg.call.greeting
     if args.no_greeting:
-        greeting = None
+        greeting = ""
     res = session.run(number=args.number, greeting=greeting)
     print(f"call ended: {res.end_reason} after {res.duration_s:.1f}s, {len(res.turns)} turns")
     for t in res.turns:

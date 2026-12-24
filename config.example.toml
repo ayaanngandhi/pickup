@@ -11,7 +11,7 @@ out_rate = 24000                   # TTS audio going back into the call
 block_ms = 30
 
 [vad]
-energy = 0.015                     # RMS threshold (float32, ~-36 dBFS)
+energy = 0.004                     # RMS threshold (float32, ~-48 dBFS)
 speech_start_blocks = 3            # consecutive loud blocks needed to open an utterance
 silence_s = 0.8                    # trailing silence that closes an utterance
 min_speech_s = 0.25
@@ -48,6 +48,7 @@ greeting = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."
 max_seconds = 240
 idle_hangup_s = 15
 listen_timeout_s = 20
+answer_timeout_s = 45
 
 [incoming]
 poll_s = 1.0

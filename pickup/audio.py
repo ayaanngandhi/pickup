@@ -64,6 +64,7 @@ class SoundDeviceIO(AudioIO):
         self.hw_rate = hw_rate
         self._in = None
         self._out = None
+        self._out_channels = 1
 
     @staticmethod
     def _find(sd, spec: str, *, kind: str) -> int:
@@ -101,9 +102,11 @@ class SoundDeviceIO(AudioIO):
             raise AudioError(f"sounddevice not available: {exc}") from exc
         in_idx = self._find(sd, self.input_device, kind="input")
         out_idx = self._find(sd, self.output_device, kind="output")
+        out_dev = sd.query_devices()[out_idx]
+        self._out_channels = 2 if out_dev["max_output_channels"] >= 2 else 1
         self._in = sd.InputStream(device=in_idx, channels=1, samplerate=self.hw_rate,
                                   dtype="float32", blocksize=int(self.hw_rate * self.block_ms / 1000))
-        self._out = sd.OutputStream(device=out_idx, channels=1, samplerate=self.hw_rate,
+        self._out = sd.OutputStream(device=out_idx, channels=self._out_channels, samplerate=self.hw_rate,
                                     dtype="float32", blocksize=0)
         self._in.start()
         self._out.start()
@@ -135,7 +138,10 @@ class SoundDeviceIO(AudioIO):
             return
         if self.hw_rate != self.out_rate:
             arr = resample(arr, self.out_rate, self.hw_rate)
-        self._out.write(arr.reshape(-1, 1))
+        if self._out_channels == 2:
+            self._out.write(np.column_stack([arr, arr]))
+        else:
+            self._out.write(arr.reshape(-1, 1))
 
     def drain(self, seconds: float = 0.0) -> None:
         """Discard whatever input is buffered right now, for up to ``seconds``.

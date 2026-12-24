@@ -34,7 +34,7 @@ class AudioConfig:
 
 @dataclass
 class VadConfig:
-    energy: float = 0.015
+    energy: float = 0.004
     speech_start_blocks: int = 3
     silence_s: float = 0.8
     min_speech_s: float = 0.25
@@ -80,6 +80,7 @@ class CallConfig:
     max_seconds: float = 240.0
     idle_hangup_s: float = 15.0
     listen_timeout_s: float = 20.0
+    answer_timeout_s: float = 45.0
 
 
 @dataclass

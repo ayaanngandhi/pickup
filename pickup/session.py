@@ -6,6 +6,7 @@ offline in tests with FileIO + stubs, and on real devices on the MacBook.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ from .tts import EdgeTts, SilentTts, Tts
 from .vad import Listener
 
 log = logging.getLogger("pickup")
+_TIMER_RE = re.compile(r"\d\d:\d\d")
 
 
 @dataclass
@@ -102,7 +104,11 @@ class CallSession:
         text = (text or "").strip()
         if not text:
             return
-        samples = self.tts.synthesize(text)
+        try:
+            samples = self.tts.synthesize(text)
+        except Exception as exc:
+            log.warning("tts failed: %s", exc)
+            return
         if samples is None or not len(samples):
             return
         dur = len(samples) / float(self.audio.out_rate)
@@ -132,21 +138,48 @@ class CallSession:
         except Exception:
             pass
 
+    def _wait_for_answer(self, poll_fn=None, poll_interval: float = 0.5) -> bool:
+        """Poll Phone.app state until the mm:ss call timer appears, or until answer_timeout_s."""
+        timeout_s = getattr(self.cfg.call, "answer_timeout_s", 45.0)
+        if timeout_s <= 0:
+            return False
+        if poll_fn is None:
+            from .incoming import phone_state
+            poll_fn = phone_state
+        t0 = time.monotonic()
+        deadline = t0 + timeout_s
+        while time.monotonic() < deadline:
+            state, detail = poll_fn()
+            if state == "active" and _TIMER_RE.search(detail or ""):
+                log.info("answered after %.1fs", time.monotonic() - t0)
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval, remaining))
+        log.warning("call not answered within %.0fs; continuing", timeout_s)
+        return False
+
     def run(self, number: str | None = None, greeting: str | None = None) -> CallResult:
         """Place the call (if a number is given) and run the conversation loop."""
         result = CallResult()
         greeting = self.cfg.call.greeting if greeting is None else greeting
         started = time.monotonic()
         prev_defaults = None
-        if number and sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
-                and getattr(self.cfg.audio, "route_system_default", True):
-            from .audio import get_default_devices, set_default_devices
-            prev_defaults = get_default_devices()
-            set_default_devices(self.cfg.audio.input_device, self.cfg.audio.output_device)
-        if number:
-            self.dialer.dial(number)
-        self.audio.start()
+        dialed = False
         try:
+            if number and sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
+                    and getattr(self.cfg.audio, "route_system_default", True):
+                from .audio import get_default_devices, set_default_devices
+                prev_defaults = get_default_devices()
+                set_default_devices(self.cfg.audio.input_device, self.cfg.audio.output_device)
+            if number:
+                self.dialer.dial(number)
+                dialed = True
+                if sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
+                        and isinstance(self.dialer, MacDialer):
+                    self._wait_for_answer()
+            self.audio.start()
             if greeting:
                 log.info("bot: %s", greeting)
                 self.say(greeting)
@@ -186,13 +219,19 @@ class CallSession:
                 self.say(reply)
         finally:
             try:
-                if number:
+                if dialed:
                     self.dialer.hangup()
             except Exception:
                 pass
-            self.audio.close()
+            try:
+                self.audio.close()
+            except Exception:
+                pass
             result.duration_s = time.monotonic() - started
             if prev_defaults and any(prev_defaults):
-                from .audio import set_default_devices
-                set_default_devices(prev_defaults[0], prev_defaults[1])
+                try:
+                    from .audio import set_default_devices
+                    set_default_devices(prev_defaults[0], prev_defaults[1])
+                except Exception:
+                    pass
         return result
