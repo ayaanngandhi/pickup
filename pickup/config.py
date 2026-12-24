@@ -83,6 +83,17 @@ class CallConfig:
 
 
 @dataclass
+class IncomingConfig:
+    poll_s: float = 1.0
+    notify: bool = True
+    hermes_url: str = "http://192.168.68.129:8642/v1/chat/completions"
+    hermes_model: str = "ayaan"
+    api_key_env: str = "HERMES_API_SERVER_KEY"
+    prompt: str = ("[pickup] Incoming call ringing on the Mac (caller: {caller}, "
+                   "from the Phone.app accessibility state). Tell Ayaan.")
+
+
+@dataclass
 class Config:
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VadConfig = field(default_factory=VadConfig)
@@ -90,6 +101,7 @@ class Config:
     llm: LlmConfig = field(default_factory=LlmConfig)
     tts: TtsConfig = field(default_factory=TtsConfig)
     call: CallConfig = field(default_factory=CallConfig)
+    incoming: IncomingConfig = field(default_factory=IncomingConfig)
 
 
 _SECTIONS: dict[str, type] = {
@@ -99,6 +111,7 @@ _SECTIONS: dict[str, type] = {
     "llm": LlmConfig,
     "tts": TtsConfig,
     "call": CallConfig,
+    "incoming": IncomingConfig,
 }
 
 T = TypeVar("T")

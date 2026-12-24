@@ -72,6 +72,15 @@ def _cmd_selftest(args) -> int:
     return 0 if res.turns else 1
 
 
+def _cmd_watch(args) -> int:
+    from .incoming import watch
+    cfg = load_config(args.config)
+    if args.interval:
+        cfg.incoming.poll_s = args.interval
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    return watch(cfg, once=args.once)
+
+
 def _cmd_call(args) -> int:
     from .session import CallSession
     cfg = load_config(args.config)
@@ -109,6 +118,11 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--caller-voice", default="en-IN-PrabhatNeural")
     t.add_argument("--out", default="selftest_out.wav")
     t.set_defaults(fn=_cmd_selftest)
+
+    w = sub.add_parser("watch", help="watch Phone.app for incoming calls and tell Hermes")
+    w.add_argument("--once", action="store_true", help="print current phone state and exit")
+    w.add_argument("--interval", type=float, default=None)
+    w.set_defaults(fn=_cmd_watch)
 
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")

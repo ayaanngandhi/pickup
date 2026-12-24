@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var statusMenuItem: NSMenuItem!
     var proc: Process?
+    var watcherProc: Process?
+    var watchItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -33,6 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let test = NSMenuItem(title: "Self-test (offline)", action: #selector(selfTest), keyEquivalent: "t")
         test.target = self
         m.addItem(test)
+
+        watchItem = NSMenuItem(title: "Watch for incoming calls", action: #selector(toggleWatch), keyEquivalent: "w")
+        watchItem.target = self
+        m.addItem(watchItem)
 
         let log = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: "l")
         log.target = self
@@ -64,6 +70,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func selfTest() {
         runPickup(["selftest", "--out", "/tmp/pickup_selftest.wav"])
+    }
+
+    @objc func toggleWatch() {
+        if let w = watcherProc, w.isRunning {
+            w.terminate()
+            watcherProc = nil
+            watchItem.title = "Watch for incoming calls"
+            statusMenuItem.title = "Ready"
+            appendLog("watcher stopped")
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: PICKUP_BIN)
+        p.arguments = ["watch"]
+        p.currentDirectoryURL = URL(fileURLWithPath: PICKUP_DIR)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        out.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if !d.isEmpty { self.appendLog(String(data: d, encoding: .utf8) ?? "") }
+        }
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.watcherProc = nil
+                self?.watchItem.title = "Watch for incoming calls"
+            }
+        }
+        do {
+            try p.run()
+            watcherProc = p
+            watchItem.title = "Stop watching incoming calls"
+            appendLog("watcher started")
+        } catch {
+            appendLog("watcher start failed: \(error)")
+            NSSound.beep()
+        }
     }
 
     @objc func openLog() {

@@ -48,3 +48,11 @@ greeting = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."
 max_seconds = 240
 idle_hangup_s = 15
 listen_timeout_s = 20
+
+[incoming]
+poll_s = 1.0
+notify = true
+hermes_url = "http://192.168.68.129:8642/v1/chat/completions"
+hermes_model = "ayaan"
+api_key_env = "HERMES_API_SERVER_KEY"
+prompt = "[pickup] Incoming call ringing on the Mac (caller: {caller}). Tell Ayaan."
