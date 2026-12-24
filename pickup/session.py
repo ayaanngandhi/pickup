@@ -6,6 +6,7 @@ offline in tests with FileIO + stubs, and on real devices on the MacBook.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from dataclasses import dataclass, field
 
@@ -42,7 +43,8 @@ def build_audio(cfg: Config, *, caller_audio: np.ndarray | None = None) -> Audio
     if a.backend == "null":
         return FileIO(None, in_rate=a.in_rate, out_rate=a.out_rate)
     if a.backend in ("blackhole", "sounddevice"):
-        return SoundDeviceIO(a.input_device, a.output_device, a.in_rate, a.out_rate, a.block_ms)
+        return SoundDeviceIO(a.input_device, a.output_device, a.in_rate, a.out_rate, a.block_ms,
+                             getattr(a, "hw_rate", 48000))
     raise ValueError(f"unknown audio backend: {a.backend!r}")
 
 
@@ -101,6 +103,12 @@ class CallSession:
         result = CallResult()
         greeting = self.cfg.call.greeting if greeting is None else greeting
         started = time.monotonic()
+        prev_defaults = None
+        if number and sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
+                and getattr(self.cfg.audio, "route_system_default", True):
+            from .audio import get_default_devices, set_default_devices
+            prev_defaults = get_default_devices()
+            set_default_devices(self.cfg.audio.input_device, self.cfg.audio.output_device)
         if number:
             self.dialer.dial(number)
         self.audio.start()
@@ -150,4 +158,7 @@ class CallSession:
                 pass
             self.audio.close()
             result.duration_s = time.monotonic() - started
+            if prev_defaults and any(prev_defaults):
+                from .audio import set_default_devices
+                set_default_devices(prev_defaults[0], prev_defaults[1])
         return result

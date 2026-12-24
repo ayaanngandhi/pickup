@@ -9,6 +9,7 @@ speech is written at ``out_rate`` (24 kHz, what edge-tts produces natively).
 from __future__ import annotations
 
 import io
+import subprocess
 import time
 import wave
 from abc import ABC, abstractmethod
@@ -42,15 +43,21 @@ class AudioIO(ABC):
 
 
 class SoundDeviceIO(AudioIO):
-    """Real audio devices via python-sounddevice (PortAudio)."""
+    """Real audio devices via python-sounddevice (PortAudio).
+
+    Streams open at ``hw_rate`` (48 kHz — BlackHole's native rate) and are
+    resampled in software to ``in_rate`` (16 kHz for STT) / from ``out_rate``
+    (24 kHz from edge-tts), because the virtual device may not accept 16 kHz.
+    """
 
     def __init__(self, input_device: str, output_device: str, in_rate: int = 16000,
-                 out_rate: int = 24000, block_ms: int = 30):
+                 out_rate: int = 24000, block_ms: int = 30, hw_rate: int = 48000):
         self.input_device = input_device
         self.output_device = output_device
         self.in_rate = in_rate
         self.out_rate = out_rate
         self.block_ms = block_ms
+        self.hw_rate = hw_rate
         self._in = None
         self._out = None
 
@@ -90,9 +97,9 @@ class SoundDeviceIO(AudioIO):
             raise AudioError(f"sounddevice not available: {exc}") from exc
         in_idx = self._find(sd, self.input_device, kind="input")
         out_idx = self._find(sd, self.output_device, kind="output")
-        self._in = sd.InputStream(device=in_idx, channels=1, samplerate=self.in_rate,
-                                  dtype="float32", blocksize=int(self.in_rate * self.block_ms / 1000))
-        self._out = sd.OutputStream(device=out_idx, channels=1, samplerate=self.out_rate,
+        self._in = sd.InputStream(device=in_idx, channels=1, samplerate=self.hw_rate,
+                                  dtype="float32", blocksize=int(self.hw_rate * self.block_ms / 1000))
+        self._out = sd.OutputStream(device=out_idx, channels=1, samplerate=self.hw_rate,
                                     dtype="float32", blocksize=0)
         self._in.start()
         self._out.start()
@@ -108,13 +115,23 @@ class SoundDeviceIO(AudioIO):
         self._in = self._out = None
 
     def read(self, frames: int) -> np.ndarray:
-        data, _overflowed = self._in.read(frames)
-        return np.asarray(data[:, 0], dtype=np.float32)
+        hw_frames = max(1, int(round(frames * self.hw_rate / self.in_rate)))
+        data, _overflowed = self._in.read(hw_frames)
+        x = np.asarray(data[:, 0], dtype=np.float32)
+        if self.hw_rate != self.in_rate:
+            x = resample(x, self.hw_rate, self.in_rate)
+            if x.size < frames:
+                x = np.pad(x, (0, frames - x.size))
+            x = x[:frames]
+        return x
 
     def write(self, samples: np.ndarray) -> None:
-        arr = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
-        if len(arr):
-            self._out.write(arr)
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if not arr.size:
+            return
+        if self.hw_rate != self.out_rate:
+            arr = resample(arr, self.out_rate, self.hw_rate)
+        self._out.write(arr.reshape(-1, 1))
 
 
 class FileIO(AudioIO):
@@ -215,3 +232,57 @@ def resample(samples: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
     x_old = np.linspace(0.0, 1.0, samples.size, dtype=np.float64)
     x_new = np.linspace(0.0, 1.0, n, dtype=np.float64)
     return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+# --- macOS system audio routing (Hammerspoon hs CLI) ------------------------
+# The Phone app plays the call through the *system default* output and records
+# from the system default input, so a call needs the defaults pointed at
+# BlackHole for its duration (then restored).
+
+HS_CLI = "/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs"
+
+
+def _hs_cli_path() -> str | None:
+    import shutil as _sh
+    if _sh.which("hs"):
+        return _sh.which("hs")
+    return HS_CLI if Path(HS_CLI).exists() else None
+
+
+def _hs(code: str, timeout: float = 10.0) -> str | None:
+    hs = _hs_cli_path()
+    if not hs:
+        return None
+    try:
+        proc = subprocess.run([hs, "-c", code], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    lines = [ln.strip() for ln in proc.stdout.splitlines()
+             if ln.strip() and not ln.startswith("-- Loading extension")]
+    return lines[-1] if lines else None
+
+
+def get_default_devices() -> tuple[str | None, str | None]:
+    """(default input name, default output name) — macOS only, via Hammerspoon."""
+    out = _hs('local i = hs.audiodevice.defaultInputDevice(); local o = hs.audiodevice.defaultOutputDevice(); '
+              'return (i and i:name() or "") .. "|" .. (o and o:name() or "")')
+    if not out or "|" not in out:
+        return (None, None)
+    a, _, b = out.partition("|")
+    return (a or None, b or None)
+
+
+def set_default_devices(input_name: str | None = None, output_name: str | None = None) -> bool:
+    """Point the macOS default input/output at devices by (substring) name."""
+    parts = []
+    if input_name:
+        parts.append(f'local d = nil; for _, x in ipairs(hs.audiodevice.allInputDevices()) do '
+                     f'if x:name():lower():find("{input_name.lower()}", 1, true) then d = x break end end; '
+                     f'if d then d:setDefaultInputDevice() end')
+    if output_name:
+        parts.append(f'local d = nil; for _, x in ipairs(hs.audiodevice.allOutputDevices()) do '
+                     f'if x:name():lower():find("{output_name.lower()}", 1, true) then d = x break end end; '
+                     f'if d then d:setDefaultOutputDevice() end')
+    if not parts:
+        return False
+    return _hs(" ".join(parts) + ' return "ok"') == "ok"

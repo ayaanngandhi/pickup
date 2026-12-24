@@ -28,6 +28,8 @@ class AudioConfig:
     in_rate: int = 16000
     out_rate: int = 24000
     block_ms: int = 30
+    hw_rate: int = 48000  # device stream rate (BlackHole native); resampled in software
+    route_system_default: bool = True  # macOS: point system default in/out at the device during a call
 
 
 @dataclass
