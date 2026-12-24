@@ -41,6 +41,37 @@ def _cmd_say(args) -> int:
     return 0
 
 
+def _cmd_selftest(args) -> int:
+    """Full offline loop: fake caller WAV -> VAD -> Groq STT -> LLM -> edge TTS -> wav."""
+    import numpy as np
+    from .audio import FileIO, resample, write_wav
+    from .session import CallSession
+    from .telephony import MockDialer
+    from .tts import EdgeTts
+
+    cfg = load_config(args.config)
+    line = args.line or "Hello, I would like to book a table for four people at eight o'clock tonight."
+    caller_voice = EdgeTts(args.caller_voice, "+0%", 24000)
+    caller_24 = caller_voice.synthesize(line)
+    caller_16 = resample(caller_24, 24000, cfg.audio.in_rate)
+    pad = lambda s: np.zeros(int(cfg.audio.in_rate * s), dtype=np.float32)
+    caller = np.concatenate([pad(0.4), caller_16, pad(1.2)])
+    cfg.audio.in_rate = cfg.audio.in_rate
+    cfg.call.idle_hangup_s = 1.2
+    cfg.call.listen_timeout_s = 1.5
+    audio = FileIO(caller, in_rate=cfg.audio.in_rate, out_rate=cfg.audio.out_rate)
+    sess = CallSession(cfg, audio=audio, dialer=MockDialer())
+    res = sess.run(number=None, greeting="Hello, this is Toby.")
+    print(f"selftest: {len(res.turns)} turn(s), end_reason={res.end_reason}, {res.duration_s:.1f}s")
+    for t in res.turns:
+        print(f"  caller: {t.caller!r}")
+        print(f"     bot: {t.bot!r}")
+    if audio.spoken.size:
+        write_wav(args.out, audio.spoken, cfg.audio.out_rate)
+        print(f"bot audio -> {args.out} ({audio.spoken.size / cfg.audio.out_rate:.1f}s)")
+    return 0 if res.turns else 1
+
+
 def _cmd_call(args) -> int:
     from .session import CallSession
     cfg = load_config(args.config)
@@ -72,6 +103,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("text", nargs="+")
     s.add_argument("--file", help="write a wav instead of playing")
     s.set_defaults(fn=_cmd_say)
+
+    t = sub.add_parser("selftest", help="offline end-to-end: fake caller wav -> stt -> llm -> tts -> wav")
+    t.add_argument("--line", default=None, help="what the fake caller says")
+    t.add_argument("--caller-voice", default="en-IN-PrabhatNeural")
+    t.add_argument("--out", default="selftest_out.wav")
+    t.set_defaults(fn=_cmd_selftest)
 
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")

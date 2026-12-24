@@ -202,3 +202,16 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
     if channels > 1:
         data = data.reshape(-1, channels).mean(axis=1)
     return data.astype(np.float32), rate
+
+
+def resample(samples: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+    """Linear-interpolation resample (good enough for voice-band audio)."""
+    samples = np.asarray(samples, dtype=np.float32)
+    if sr_from == sr_to or samples.size == 0:
+        return samples
+    n = int(round(samples.size * sr_to / sr_from))
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    x_old = np.linspace(0.0, 1.0, samples.size, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
