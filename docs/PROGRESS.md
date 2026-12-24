@@ -50,6 +50,24 @@
   (Live inbound ring not yet exercised — needs a real incoming call.)
 - Hermes `agent.max_turns` bumped 80 → 200.
 
+## 2026-12-24 17:15 — the real-call audio bug (fixed)
+
+Root causes of "call connected but nobody could hear anything":
+1. **No Microphone TCC for the ssh-spawned python** — macOS returns silence for every input device (even BlackHole). Fixed by
+   running calls through `Pickup.app` (`pickup://call?number=…&greeting=…&system=…`), which has mic permission
+   (AVCaptureDevice.requestAccess); child inherits its TCC identity. `pickup mic-test` (BlackHole loopback) → peak 0.300.
+2. **Phone.app has its own Audio menu** (Microphone / Output, each with "Use System Setting" + devices) —
+   pinned both to BlackHole 2ch via AX (checkmarks ✓). "Use System Setting" did not follow our default switch.
+3. `phone_hangup.lua` — the in-call button is **"Leave"** (not End); state `active` now also from "Using Your iPhone"/Leave.
+4. `say()` was deaf for ~2×dur after each line (sleep(dur) + drain(dur)) → the caller's reply got thrown away.
+   Now a drain thread discards our BlackHole echo *during* playback, then a 0.35 s tail; back to listening right after.
+
+**Echo test line (no Indian carrier line exists — searched):** +1 858 676 3046 (delayed echo, ISD).
+Full loop verified: TTS → BlackHole → Phone mic → echo → BlackHole capture → Groq STT → LLM → TTS.
+`pickup://listen-test` / `pickup://mic-test` URL actions added for checks.
+
+**Mom call 17:14:** greeting heard, caller turn "Beep." captured, bot replied, 63.2 s, 1 turn.
+
 **Still open**
 - Real end-to-end call with audio (needs a number that answers; self-call only).
 - Incoming detection is heuristic AX text matching; validate on a real incoming call.
