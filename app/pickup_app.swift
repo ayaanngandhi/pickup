@@ -1,0 +1,120 @@
+// Pickup — menu-bar app for the pickup call pipeline.
+// Build: scripts/build_app.sh  (swiftc + Info.plist → dist/Pickup.app)
+import Cocoa
+
+let PICKUP_BIN = "/Users/ayaanngandhi/projects/pickup/.venv/bin/pickup"
+let PICKUP_DIR = "/Users/ayaanngandhi/projects/pickup"
+let LOG_PATH = ("~/Library/Logs/Pickup.log" as NSString).expandingTildeInPath
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var statusItem: NSStatusItem!
+    var statusMenuItem: NSMenuItem!
+    var proc: Process?
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = statusItem.button {
+            let img = NSImage(systemSymbolName: "phone.fill", accessibilityDescription: "Pickup")
+            img?.isTemplate = true
+            btn.image = img
+            btn.toolTip = "Pickup — AI phone calls"
+        }
+
+        let m = NSMenu()
+        statusMenuItem = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
+        statusMenuItem.isEnabled = false
+        m.addItem(statusMenuItem)
+        m.addItem(.separator())
+
+        let call = NSMenuItem(title: "Call a number…", action: #selector(callPrompt), keyEquivalent: "c")
+        call.target = self
+        m.addItem(call)
+
+        let test = NSMenuItem(title: "Self-test (offline)", action: #selector(selfTest), keyEquivalent: "t")
+        test.target = self
+        m.addItem(test)
+
+        let log = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: "l")
+        log.target = self
+        m.addItem(log)
+
+        m.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit Pickup", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        m.addItem(quit)
+
+        statusItem.menu = m
+    }
+
+    @objc func callPrompt() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Call a number"
+        alert.informativeText = "Pickup dials through your iPhone and hands the call to the AI."
+        alert.addButton(withTitle: "Call")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "+91 98765 43210"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let number = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !number.isEmpty { runPickup(["call", number]) }
+    }
+
+    @objc func selfTest() {
+        runPickup(["selftest", "--out", "/tmp/pickup_selftest.wav"])
+    }
+
+    @objc func openLog() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: LOG_PATH))
+    }
+
+    private func appendLog(_ s: String) {
+        let line = "\(Date()) \(s)\n"
+        if let fh = FileHandle(forWritingAtPath: LOG_PATH) {
+            fh.seekToEndOfFile()
+            fh.write(line.data(using: .utf8)!)
+            fh.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: LOG_PATH, contents: line.data(using: .utf8))
+        }
+    }
+
+    private func runPickup(_ args: [String]) {
+        if let p = proc, p.isRunning { NSSound.beep(); return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: PICKUP_BIN)
+        p.arguments = args
+        p.currentDirectoryURL = URL(fileURLWithPath: PICKUP_DIR)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        out.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if !d.isEmpty { self.appendLog(String(data: d, encoding: .utf8) ?? "") }
+        }
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.statusMenuItem.title = "Ready"
+                self?.proc = nil
+            }
+        }
+        do {
+            try p.run()
+            proc = p
+            statusMenuItem.title = "Running: \(args.joined(separator: " "))"
+            appendLog("run: \(args.joined(separator: " "))")
+        } catch {
+            statusMenuItem.title = "Failed to start"
+            appendLog("error: \(error)")
+            NSSound.beep()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
