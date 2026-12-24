@@ -24,7 +24,7 @@ Devices"), listens to the caller, thinks, and talks back — then hangs up.
 - [x] TTS: `edge-tts` (Voices: en-IN-NeerjaNeural / hi-IN-SwaraNeural), mp3 decoded with macOS `afconvert`
 - [x] Dial / hang up via FaceTime (`tel://` URL + System Events banner confirm)
 - [x] `pickup doctor` diagnostics
-- [ ] BlackHole install + real call (needs admin / Accessibility permission)
+- [ ] BlackHole install + real call (needs admin / Accessibility permission) — see docs/PROGRESS.md
 - See `docs/ROADMAP.md` for what's next (barge-in, incoming calls, tool calls…)
 
 ## Quick start
@@ -71,3 +71,6 @@ docs/            ARCHITECTURE.md, SETUP.md, ROADMAP.md
 ## License
 
 MIT — see `LICENSE`.
+
+## Progress
+Dated log: `docs/PROGRESS.md`. Offline end-to-end check: `pickup selftest`.
