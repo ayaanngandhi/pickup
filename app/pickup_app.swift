@@ -85,6 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 runPickup(["mic-test"])
             case "listen-test":
                 runPickup(["listen-test"])
+            case "record":
+                runPickup(["record"])
             case "selftest":
                 selfTest()
             default:

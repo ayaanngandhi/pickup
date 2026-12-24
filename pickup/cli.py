@@ -127,6 +127,22 @@ def _cmd_listen_test(args) -> int:
     return 0
 
 
+def _cmd_record(args) -> int:
+    """Record from the BlackHole input to a wav (debug: what is really arriving)."""
+    import numpy as np
+    import sounddevice as sd
+
+    from .audio import write_wav
+
+    sr = 48000
+    dev_in = sd.query_devices(args.device, "input")["index"]
+    x = sd.rec(int(sr * args.seconds), samplerate=sr, channels=1, device=dev_in, dtype="float32")
+    sd.wait()
+    write_wav(args.out, np.asarray(x).reshape(-1), sr)
+    print("recorded %.1fs to %s (peak %.3f)" % (args.seconds, args.out, float(np.abs(x).max())))
+    return 0
+
+
 def _cmd_call(args) -> int:
     from .session import CallSession
     cfg = load_config(args.config)
@@ -179,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     lt.add_argument("--device", default="BlackHole 2ch")
     lt.add_argument("--seconds", type=float, default=3.0)
     lt.set_defaults(fn=_cmd_listen_test)
+
+    rt = sub.add_parser("record", help="record from BlackHole to a wav")
+    rt.add_argument("--device", default="BlackHole 2ch")
+    rt.add_argument("--seconds", type=float, default=8.0)
+    rt.add_argument("--out", default="/tmp/pickup_record.wav")
+    rt.set_defaults(fn=_cmd_record)
 
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")
