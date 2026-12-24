@@ -18,7 +18,8 @@ while head <= #queue and seen < 500 do
     local t = tostring(e:attributeValue("AXTitle") or "")
     local d = tostring(e:attributeValue("AXDescription") or "")
     local s = (t .. " " .. d):lower()
-    if s:find("end call") or s:find("hang up") or s:find("hangup") or t == "End" or s:find("^end") then
+    if s:find("end call") or s:find("hang up") or s:find("hangup") or t == "End" or t == "Leave"
+       or s:find("^end") then
       local okp, err = pcall(function() e:performAction("AXPress") end)
       if okp then return "pressed:" .. (t ~= "" and t or d) end
       return "press-failed:" .. tostring(err)

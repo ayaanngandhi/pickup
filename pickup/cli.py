@@ -112,6 +112,21 @@ def _cmd_mic_test(args) -> int:
     return 0
 
 
+def _cmd_listen_test(args) -> int:
+    """Record a few seconds from a device and report its level (is the call audio arriving?)."""
+    import numpy as np
+    import sounddevice as sd
+
+    sr = 48000
+    dev_in = sd.query_devices(args.device, "input")["index"]
+    x = sd.rec(int(sr * args.seconds), samplerate=sr, channels=1, device=dev_in, dtype="float32")
+    sd.wait()
+    print("listen-test %s %.1fs peak %.3f rms %.4f" % (args.device, args.seconds,
+                                                      float(np.abs(x).max()),
+                                                      float(np.sqrt((x ** 2).mean()))))
+    return 0
+
+
 def _cmd_call(args) -> int:
     from .session import CallSession
     cfg = load_config(args.config)
@@ -159,6 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     mt = sub.add_parser("mic-test", help="BlackHole loopback round-trip (checks mic TCC + loopback)")
     mt.add_argument("--device", default="BlackHole 2ch")
     mt.set_defaults(fn=_cmd_mic_test)
+
+    lt = sub.add_parser("listen-test", help="record from a device and print its level")
+    lt.add_argument("--device", default="BlackHole 2ch")
+    lt.add_argument("--seconds", type=float, default=3.0)
+    lt.set_defaults(fn=_cmd_listen_test)
 
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")

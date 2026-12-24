@@ -83,6 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 toggleWatch()
             case "mic-test":
                 runPickup(["mic-test"])
+            case "listen-test":
+                runPickup(["listen-test"])
             case "selftest":
                 selfTest()
             default:

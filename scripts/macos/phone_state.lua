@@ -29,7 +29,7 @@ while head <= #queue and seen < 700 do
            or (s:find("accept") and s:find("call")) or (s:find("decline") and s:find("call")) then
           incoming = true
         end
-        if s == "end" or s == "end call" or s == "hang up" or s == "hangup" or s == "hangup call" then
+        if s == "end" or s == "end call" or s == "hang up" or s == "hangup" or s == "hangup call" or s == "leave" then
           active = true
         end
         if title == "Call" or desc == "call" then confirm = true end
@@ -41,7 +41,7 @@ while head <= #queue and seen < 700 do
         texts[#texts + 1] = v
         local lv = v:lower()
         if lv:find("incoming call") or lv:find("is calling") then incoming = true end
-        if lv == "calling" or lv:find("calling…") or lv:find("calling...") or lv:find("ongoing") then active = true end
+        if lv:find("using your iphone") or lv == "calling" or lv:find("calling…") or lv:find("calling...") or lv:find("ongoing") then active = true end
       end
     end
   end
