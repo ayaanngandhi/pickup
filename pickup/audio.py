@@ -138,20 +138,27 @@ class SoundDeviceIO(AudioIO):
         self._out.write(arr.reshape(-1, 1))
 
     def drain(self, seconds: float = 0.0) -> None:
-        """Read and throw away input for ``seconds``.
+        """Discard whatever input is buffered right now, for up to ``seconds``.
 
         BlackHole is a loopback: everything written to its output shows up on its
-        input, so after we speak, our own TTS is sitting in the capture buffer.
-        Flush it before listening for the caller.
+        input, so while we speak our own TTS sits in the capture buffer. Read it
+        out as fast as it is available (never block waiting for more).
         """
         if self._in is None:
             return
         end = time.monotonic() + max(0.0, seconds)
         n = max(1, int(self.hw_rate * 0.03))
         while True:
-            self._in.read(n)
-            if time.monotonic() >= end:
+            try:
+                avail = int(getattr(self._in, "read_available", 0) or 0)
+            except Exception:
+                avail = 0
+            if avail >= n:
+                self._in.read(n)
+            elif time.monotonic() >= end:
                 break
+            else:
+                time.sleep(0.01)
 
 
 class FileIO(AudioIO):

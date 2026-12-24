@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -91,20 +92,45 @@ class CallSession:
         self.listener = Listener(self.audio, cfg.vad)
 
     def say(self, text: str) -> None:
+        """Speak a line and swallow our own BlackHole echo while it plays.
+
+        BlackHole loops our write straight back into the input, so a drain thread
+        discards capture **during** playback (we are talking anyway) and a short
+        drain clears the tail. Then we go straight back to listening — we must not
+        stay deaf after the last word, or the caller's reply is lost.
+        """
         text = (text or "").strip()
         if not text:
             return
         samples = self.tts.synthesize(text)
-        if samples is not None and len(samples):
+        if samples is None or not len(samples):
+            return
+        dur = len(samples) / float(self.audio.out_rate)
+        stop = threading.Event()
+
+        def _drain_loop():
+            while not stop.is_set():
+                try:
+                    self.audio.drain(0.05)
+                except Exception:
+                    break
+                time.sleep(0.01)
+
+        worker = threading.Thread(target=_drain_loop, daemon=True)
+        worker.start()
+        t0 = time.monotonic()
+        try:
             self.audio.write(samples)
-            # BlackHole loops our write back into the input: let the line play out,
-            # then throw away the echo before listening for the caller.
-            dur = len(samples) / float(self.audio.out_rate)
-            time.sleep(dur + 0.05)
-            try:
-                self.audio.drain(dur + 0.3)
-            except Exception:
-                pass
+            left = dur - (time.monotonic() - t0)
+            if left > 0:
+                time.sleep(left + 0.05)
+        finally:
+            stop.set()
+            worker.join(timeout=1.0)
+        try:
+            self.audio.drain(0.35)  # trailing echo of the last word
+        except Exception:
+            pass
 
     def run(self, number: str | None = None, greeting: str | None = None) -> CallResult:
         """Place the call (if a number is given) and run the conversation loop."""
