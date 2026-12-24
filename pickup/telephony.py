@@ -10,10 +10,13 @@ reach non-Apple numbers). macOS strips * and # from URL schemes.
 """
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 
 class DialerError(RuntimeError):
@@ -144,10 +147,41 @@ return "no-hangup-control"
 '''
 
 
-class MacDialer(Dialer):
-    """FaceTime + Continuity (iPhone cellular line)."""
+## macOS 27 note: `tel://` opens the Phone app, which shows a "Click to Call" popover
+## with a Call button. Hammerspoon (Accessibility granted) can press it through its
+## AX API — scripts/macos/phone_confirm.lua / phone_hangup.lua — via the `hs` CLI.
+HS_CLI = "/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs"
+_LUA_DIR = Path(__file__).resolve().parent.parent / "scripts" / "macos"
 
-    def __init__(self, confirm_timeout: float = 8.0, manual: bool = False):
+
+def _hs_cli() -> str | None:
+    if shutil.which("hs"):
+        return shutil.which("hs")
+    if Path(HS_CLI).exists():
+        return HS_CLI
+    return None
+
+
+def _hs_lua(name: str, timeout: float = 10.0) -> str | None:
+    """Run scripts/macos/<name> through Hammerspoon; return its result line or None."""
+    hs = _hs_cli()
+    script = _LUA_DIR / name
+    if not hs or not script.exists():
+        return None
+    try:
+        proc = subprocess.run([hs, "-c", f"return dofile({json.dumps(str(script))})"],
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    lines = [ln.strip() for ln in proc.stdout.splitlines()
+             if ln.strip() and not ln.startswith("-- Loading extension")]
+    return lines[-1] if lines else None
+
+
+class MacDialer(Dialer):
+    """Place/end a call on the paired iPhone through the Mac."""
+
+    def __init__(self, confirm_timeout: float = 12.0, manual: bool = False):
         self.confirm_timeout = confirm_timeout
         self.manual = manual
 
@@ -155,27 +189,35 @@ class MacDialer(Dialer):
         digits = normalize_number(number)
         subprocess.run(["open", f"tel://{digits}"], check=False)
         if self.manual:
-            input(f"Dialling {digits} through FaceTime — press Enter once the call is connected... ")
+            input(f"Dialling {digits} — press Enter once the call is connected... ")
             return
         deadline = time.monotonic() + self.confirm_timeout
         last = ""
         while time.monotonic() < deadline:
-            code, out, err = _osascript(_CONFIRM_BANNER)
-            if code == 0 and out.startswith("clicked"):
+            res = _hs_lua("phone_confirm.lua")
+            if res and res.startswith("pressed"):
                 return
-            last = (out or err)[:200]
-            if "assistive access" in (out + err).lower():
-                raise DialerError(
-                    "Accessibility permission is not granted to osascript. System Settings -> "
-                    "Privacy & Security -> Accessibility -> add /usr/bin/osascript (or run with --manual)."
-                )
-            time.sleep(0.4)
+            if res is not None:
+                last = res  # Phone app is up but the popover/button is not there yet
+            else:
+                code, out, err = _osascript(_CONFIRM_BANNER)  # older macOS fallback
+                if code == 0 and out.startswith("clicked"):
+                    return
+                last = (out or err or "no hs, no banner")[:200]
+            time.sleep(0.5)
         raise DialerError(
-            f"could not confirm the call banner in {self.confirm_timeout:.0f}s ({last}). "
-            "Use --manual to confirm by hand, or check Accessibility permission."
+            f"could not confirm the call in {self.confirm_timeout:.0f}s ({last}). "
+            "Use --manual to confirm by hand."
         )
 
     def hangup(self) -> None:
+        for _ in range(6):
+            res = _hs_lua("phone_hangup.lua")
+            if res and res.startswith("pressed"):
+                return
+            if res == "no-phone-app":
+                return
+            time.sleep(0.4)
         try:
             _osascript(_HANGUP, timeout=10.0)
         except Exception:
