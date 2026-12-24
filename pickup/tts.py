@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import wave
 from abc import ABC, abstractmethod
 
@@ -55,11 +56,15 @@ class EdgeTts(Tts):
         text = (text or "").strip()
         if not text:
             return np.zeros(0, dtype=np.float32)
-        try:
-            mp3 = asyncio.run(asyncio.wait_for(self._synth(text), timeout=self.timeout))
-        except asyncio.TimeoutError as exc:
-            raise TtsError("edge-tts timed out") from exc
-        return decode_mp3(mp3, self.out_rate)
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                mp3 = asyncio.run(asyncio.wait_for(self._synth(text), timeout=self.timeout))
+                return decode_mp3(mp3, self.out_rate)
+            except Exception as exc:  # edge-tts raises several classes (close 1006, timeout, ...)
+                last = exc
+                time.sleep(0.5 * (attempt + 1) ** 2)
+        raise TtsError(f"edge-tts failed after 3 tries: {last}")
 
 
 class SilentTts(Tts):
