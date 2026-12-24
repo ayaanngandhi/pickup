@@ -13,14 +13,27 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Pickup records the call audio from the BlackHole loopback device so the AI can hear the caller.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.ayaanngandhi.pickup</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>pickup</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

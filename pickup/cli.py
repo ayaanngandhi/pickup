@@ -86,14 +86,15 @@ def _cmd_call(args) -> int:
     cfg = load_config(args.config)
     if args.max:
         cfg.call.max_seconds = args.max
-    if args.no_greeting:
-        cfg.call.greeting = ""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
     session = CallSession(cfg)
     if args.manual:
         from .telephony import MacDialer
         session.dialer = MacDialer(manual=True)
-    res = session.run(number=args.number, greeting=cfg.call.greeting or None)
+    greeting = args.greeting if args.greeting is not None else (cfg.call.greeting or None)
+    if args.no_greeting:
+        greeting = None
+    res = session.run(number=args.number, greeting=greeting)
     print(f"call ended: {res.end_reason} after {res.duration_s:.1f}s, {len(res.turns)} turns")
     for t in res.turns:
         print(f"  caller: {t.caller}\n     bot: {t.bot}")

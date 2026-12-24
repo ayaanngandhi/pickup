@@ -1,6 +1,7 @@
 // Pickup — menu-bar app for the pickup call pipeline.
 // Build: scripts/build_app.sh  (swiftc + Info.plist → dist/Pickup.app)
 import Cocoa
+import AVFoundation
 
 let PICKUP_BIN = "/Users/ayaanngandhi/projects/pickup/.venv/bin/pickup"
 let PICKUP_DIR = "/Users/ayaanngandhi/projects/pickup"
@@ -40,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watchItem.target = self
         m.addItem(watchItem)
 
+        let mic = NSMenuItem(title: "Request microphone access", action: #selector(requestMic), keyEquivalent: "m")
+        mic.target = self
+        m.addItem(mic)
+
         let log = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: "l")
         log.target = self
         m.addItem(log)
@@ -50,6 +55,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(quit)
 
         statusItem.menu = m
+
+        // Ask once for microphone access (blackhole capture counts as mic input).
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async {
+                self.statusMenuItem.title = granted ? "Mic: granted" : "Mic: not granted"
+                self.appendLog("mic access: \(granted)")
+            }
+        }
+    }
+
+    // pickup://call?number=...   pickup://watch   pickup://selftest
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "pickup" {
+            let host = url.host ?? ""
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func q(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
+            switch host {
+            case "call":
+                if let num = q("number"), !num.isEmpty {
+                    var env: [String: String] = [:]
+                    if let s = q("system"), !s.isEmpty { env["PICKUP_LLM_SYSTEM"] = s }
+                    runPickup(["call", num], env: env)
+                }
+            case "watch":
+                toggleWatch()
+            case "selftest":
+                selfTest()
+            default:
+                break
+            }
+        }
+    }
+
+    @objc func requestMic() {
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async {
+                self.statusMenuItem.title = granted ? "Mic: granted" : "Mic: not granted"
+                self.appendLog("mic access request: \(granted)")
+            }
+        }
     }
 
     @objc func callPrompt() {
@@ -124,12 +169,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runPickup(_ args: [String]) {
+    private func runPickup(_ args: [String], env extraEnv: [String: String] = [:]) {
         if let p = proc, p.isRunning { NSSound.beep(); return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: PICKUP_BIN)
         p.arguments = args
         p.currentDirectoryURL = URL(fileURLWithPath: PICKUP_DIR)
+        if !extraEnv.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in extraEnv { env[k] = v }
+            p.environment = env
+        }
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out
