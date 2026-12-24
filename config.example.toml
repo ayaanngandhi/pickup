@@ -1,0 +1,45 @@
+# pickup configuration — copy to ~/.config/pickup/config.toml
+# Every key can be overridden with PICKUP_<SECTION>_<KEY> env vars,
+# e.g. PICKUP_AUDIO_BACKEND=file  PICKUP_LLM_MODEL=deepseek-v4.1-flash
+
+[audio]
+backend = "blackhole"              # blackhole | file | null
+input_device = "BlackHole 2ch"    # substring match on the CoreAudio device name
+output_device = "BlackHole 2ch"
+in_rate = 16000                    # caller audio going to STT
+out_rate = 24000                   # TTS audio going back into the call
+block_ms = 30
+
+[vad]
+energy = 0.015                     # RMS threshold (float32, ~-36 dBFS)
+speech_start_blocks = 3            # consecutive loud blocks needed to open an utterance
+silence_s = 0.8                    # trailing silence that closes an utterance
+min_speech_s = 0.25
+max_utterance_s = 30.0
+
+[stt]
+backend = "groq"                   # groq | scripted
+api_key_env = "GROQ_API_KEY"
+model = "whisper-large-v3-turbo"
+language = "en"
+prompt = ""                        # optional vocabulary hint for Whisper
+
+[llm]
+backend = "openai_compat"          # openai_compat | echo
+base_url = "https://opencode.ai/zen/go/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = "OPENCODE_GO_API_KEY"
+system = "You are Toby, an AI assistant on a live phone call on behalf of Ayaan. Keep replies to one or two short, natural spoken sentences. If you did not catch something, ask briefly. Never mention that you are reading text."
+temperature = 0.4
+max_history = 16
+
+[tts]
+backend = "edge"                   # edge | silent
+voice = "en-IN-NeerjaNeural"       # hi-IN-SwaraNeural for Hindi
+rate = "+0%"
+
+[call]
+greeting = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."
+max_seconds = 240
+idle_hangup_s = 15
+listen_timeout_s = 20

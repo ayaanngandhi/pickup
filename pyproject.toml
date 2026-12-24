@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pickup"
+version = "0.1.0"
+description = "AI phone-call automation: your MacBook as the audio bridge for your iPhone's line."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.26",
+    "sounddevice>=0.4.6",
+    "requests>=2.31",
+    "edge-tts>=7.0",
+]
+
+[project.scripts]
+pickup = "pickup.cli:main"
+
+[tool.setuptools]
+packages = ["pickup"]

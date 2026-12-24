@@ -1,0 +1,152 @@
+"""CallSession — the orchestrator: dial -> greeting -> listen/think/speak -> hang up.
+
+Everything is injected (audio, stt, llm, tts, dialer) so the whole loop runs
+offline in tests with FileIO + stubs, and on real devices on the MacBook.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .audio import AudioIO, FileIO, SoundDeviceIO
+from .config import Config
+from .llm import ChatLlm, EchoLlm, Llm
+from .stt import GroqStt, ScriptedStt, Stt
+from .telephony import Dialer, MacDialer, MockDialer
+from .tts import EdgeTts, SilentTts, Tts
+from .vad import Listener
+
+log = logging.getLogger("pickup")
+
+
+@dataclass
+class Turn:
+    caller: str
+    bot: str
+
+
+@dataclass
+class CallResult:
+    turns: list[Turn] = field(default_factory=list)
+    duration_s: float = 0.0
+    end_reason: str = "unknown"
+
+
+def build_audio(cfg: Config, *, caller_audio: np.ndarray | None = None) -> AudioIO:
+    a = cfg.audio
+    if a.backend == "file":
+        return FileIO(caller_audio, in_rate=a.in_rate, out_rate=a.out_rate)
+    if a.backend == "null":
+        return FileIO(None, in_rate=a.in_rate, out_rate=a.out_rate)
+    if a.backend in ("blackhole", "sounddevice"):
+        return SoundDeviceIO(a.input_device, a.output_device, a.in_rate, a.out_rate, a.block_ms)
+    raise ValueError(f"unknown audio backend: {a.backend!r}")
+
+
+def build_stt(cfg: Config, *, scripted: list[str] | None = None) -> Stt:
+    if cfg.stt.backend == "scripted":
+        return ScriptedStt(scripted or [])
+    if cfg.stt.backend == "groq":
+        import os
+        return GroqStt(os.environ.get(cfg.stt.api_key_env, ""), cfg.stt.model,
+                       cfg.stt.language, cfg.stt.prompt)
+    raise ValueError(f"unknown stt backend: {cfg.stt.backend!r}")
+
+
+def build_llm(cfg: Config) -> Llm:
+    import os
+    if cfg.llm.backend == "echo":
+        return EchoLlm()
+    if cfg.llm.backend == "openai_compat":
+        return ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model,
+                       cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history)
+    raise ValueError(f"unknown llm backend: {cfg.llm.backend!r}")
+
+
+def build_tts(cfg: Config) -> Tts:
+    if cfg.tts.backend == "silent":
+        return SilentTts(cfg.audio.out_rate)
+    if cfg.tts.backend == "edge":
+        return EdgeTts(cfg.tts.voice, cfg.tts.rate, cfg.audio.out_rate)
+    raise ValueError(f"unknown tts backend: {cfg.tts.backend!r}")
+
+
+class CallSession:
+    def __init__(self, cfg: Config, *, audio: AudioIO | None = None, stt: Stt | None = None,
+                 llm: Llm | None = None, tts: Tts | None = None, dialer: Dialer | None = None,
+                 on_turn=None):
+        self.cfg = cfg
+        self.audio = audio if audio is not None else build_audio(cfg)
+        self.stt = stt if stt is not None else build_stt(cfg)
+        self.llm = llm if llm is not None else build_llm(cfg)
+        self.tts = tts if tts is not None else build_tts(cfg)
+        self.dialer = dialer if dialer is not None else MacDialer()
+        self.on_turn = on_turn
+        self.listener = Listener(self.audio, cfg.vad)
+
+    def say(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        samples = self.tts.synthesize(text)
+        if samples is not None and len(samples):
+            self.audio.write(samples)
+
+    def run(self, number: str | None = None, greeting: str | None = None) -> CallResult:
+        """Place the call (if a number is given) and run the conversation loop."""
+        result = CallResult()
+        greeting = self.cfg.call.greeting if greeting is None else greeting
+        started = time.monotonic()
+        if number:
+            self.dialer.dial(number)
+        self.audio.start()
+        try:
+            if greeting:
+                log.info("bot: %s", greeting)
+                self.say(greeting)
+            while True:
+                elapsed = time.monotonic() - started
+                remaining = self.cfg.call.max_seconds - elapsed
+                if remaining <= 0:
+                    result.end_reason = "max_duration"
+                    break
+                wait_s = min(self.cfg.call.listen_timeout_s, remaining,
+                             self.cfg.call.idle_hangup_s)
+                utterance = self.listener.listen(timeout_s=wait_s)
+                if utterance is None:
+                    result.end_reason = "idle" if time.monotonic() - started < self.cfg.call.max_seconds else "max_duration"
+                    break
+                try:
+                    text = self.stt.transcribe(utterance, self.audio.in_rate)
+                except Exception as exc:
+                    log.warning("stt failed: %s", exc)
+                    continue
+                if not text:
+                    continue
+                log.info("caller: %s", text)
+                try:
+                    reply = self.llm.reply(text)
+                except Exception as exc:
+                    log.warning("llm failed: %s", exc)
+                    reply = "Sorry, could you say that again?"
+                log.info("bot: %s", reply)
+                turn = Turn(caller=text, bot=reply)
+                result.turns.append(turn)
+                if self.on_turn:
+                    try:
+                        self.on_turn(turn)
+                    except Exception:
+                        pass
+                self.say(reply)
+        finally:
+            try:
+                if number:
+                    self.dialer.hangup()
+            except Exception:
+                pass
+            self.audio.close()
+            result.duration_s = time.monotonic() - started
+        return result
