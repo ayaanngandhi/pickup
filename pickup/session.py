@@ -97,6 +97,14 @@ class CallSession:
         samples = self.tts.synthesize(text)
         if samples is not None and len(samples):
             self.audio.write(samples)
+            # BlackHole loops our write back into the input: let the line play out,
+            # then throw away the echo before listening for the caller.
+            dur = len(samples) / float(self.audio.out_rate)
+            time.sleep(dur + 0.05)
+            try:
+                self.audio.drain(dur + 0.3)
+            except Exception:
+                pass
 
     def run(self, number: str | None = None, greeting: str | None = None) -> CallResult:
         """Place the call (if a number is given) and run the conversation loop."""

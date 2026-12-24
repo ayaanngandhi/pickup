@@ -41,6 +41,10 @@ class AudioIO(ABC):
     def write(self, samples: np.ndarray) -> None:
         """Play ``samples`` (float32 mono at out_rate) to the call; blocks until done."""
 
+    def drain(self, seconds: float = 0.0) -> None:
+        """Discard buffered input (a loopback device hears our own write — drop the echo)."""
+        return None
+
 
 class SoundDeviceIO(AudioIO):
     """Real audio devices via python-sounddevice (PortAudio).
@@ -132,6 +136,22 @@ class SoundDeviceIO(AudioIO):
         if self.hw_rate != self.out_rate:
             arr = resample(arr, self.out_rate, self.hw_rate)
         self._out.write(arr.reshape(-1, 1))
+
+    def drain(self, seconds: float = 0.0) -> None:
+        """Read and throw away input for ``seconds``.
+
+        BlackHole is a loopback: everything written to its output shows up on its
+        input, so after we speak, our own TTS is sitting in the capture buffer.
+        Flush it before listening for the caller.
+        """
+        if self._in is None:
+            return
+        end = time.monotonic() + max(0.0, seconds)
+        n = max(1, int(self.hw_rate * 0.03))
+        while True:
+            self._in.read(n)
+            if time.monotonic() >= end:
+                break
 
 
 class FileIO(AudioIO):
