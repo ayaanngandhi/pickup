@@ -1,0 +1,806 @@
+"""Gemini Live speech-to-speech transport for Pickup.
+
+Supports two Google Live API protocols over WebSocket (using aiohttp, already
+installed as an edge-tts dependency — no extra packages required):
+
+1. ``gemini_live_duplex_1`` (model ``gemini-live-duplex-1``):
+   Live Interactions API WebSocket
+   ``wss://generativelanguage.googleapis.com/v1beta/interactions/live``
+   True full-duplex S2S: continuous 16 kHz PCM16 input via ``input.audio.append``,
+   24 kHz PCM16 output via ``output.audio.append``, transcripts via
+   ``output.transcript.*``, and async tool calling via ``function_call`` /
+   ``function_result``.
+
+2. ``gemini_live_1`` (model ``models/gemini-live-1``):
+   BidiGenerateContent WebSocket
+   ``wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent``
+   Bidirectional S2S: ``setup`` -> ``setupComplete``, 16 kHz PCM16 input via
+   ``realtimeInput.audio``, 24 kHz PCM16 output via ``serverContent.modelTurn``,
+   transcriptions, interruptions, and ``toolCall`` / ``toolResponse``.
+
+Both modes expose an ``ask_toby(question)`` function tool that queries the
+Hermes/Toby brain over HTTP in a background thread so audio streaming never stalls.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import numpy as np
+import requests
+
+from .audio import AudioIO, resample
+from .config import Config
+
+log = logging.getLogger("pickup.live")
+
+BIDI_WS_URL = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+INTERACTIONS_LIVE_WS_URL = (
+    "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+)
+
+LIVE_IN_RATE = 16000
+LIVE_OUT_RATE = 24000
+DEFAULT_CHUNK_MS = 60
+
+LIVE_BACKEND_MODELS: dict[str, tuple[str, str]] = {
+    # backend_id -> (protocol, model_name)
+    "gemini_live_1": ("bidi", "models/gemini-live-1"),
+    "gemini_live_duplex_1": ("interactions", "gemini-live-duplex-1"),
+}
+
+
+class LiveError(RuntimeError):
+    pass
+
+
+@dataclass
+class LiveTurn:
+    caller: str
+    bot: str
+
+
+@dataclass
+class LiveSessionResult:
+    turns: list[LiveTurn] = field(default_factory=list)
+    duration_s: float = 0.0
+    end_reason: str = "unknown"
+    setup_ok: bool = False
+    audio_bytes_out: int = 0
+    ttfa_s: float | None = None
+    error: str = ""
+
+
+def float32_to_pcm16_b64(samples: np.ndarray, src_rate: int = LIVE_IN_RATE) -> str:
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if src_rate != LIVE_IN_RATE and arr.size:
+        arr = resample(arr, src_rate, LIVE_IN_RATE)
+    pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    return base64.b64encode(pcm).decode("ascii")
+
+
+def pcm16_b64_to_float32(b64_data: str, dst_rate: int = LIVE_OUT_RATE) -> np.ndarray:
+    if not b64_data:
+        return np.zeros(0, dtype=np.float32)
+    raw = base64.b64decode(b64_data)
+    if not raw:
+        return np.zeros(0, dtype=np.float32)
+    # Ensure even byte length for int16
+    if len(raw) % 2:
+        raw = raw[:-1]
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if dst_rate != LIVE_OUT_RATE and samples.size:
+        samples = resample(samples, LIVE_OUT_RATE, dst_rate)
+    return samples
+
+
+def build_live_system_instruction(cfg: Config, greeting: str = "", *, duplex: bool = False) -> str:
+    """Build the Toby-on-a-live-phone-call system instruction."""
+    base = (getattr(cfg.live, "system", "") or "").strip()
+    if not base:
+        base = (
+            "You are Toby, an AI assistant on a live phone call on behalf of Ayaan. "
+            "Keep replies to one or two short, natural spoken sentences. "
+            "Reply in the caller's language; if you speak Hindi, write any transcript in Devanagari script. "
+            "If you did not catch something, ask briefly. "
+            "You can answer simple conversational turns directly, or call ask_toby when you need "
+            "Ayaan's personal context, calendar, messages, or a decision from Toby."
+        )
+    if duplex and greeting:
+        base += (
+            f" As soon as the call connects, greet the caller briefly by saying: {greeting}"
+        )
+    return base
+
+
+def query_toby_brain(cfg: Config, question: str, timeout: float = 30.0) -> str:
+    """Call the Hermes/Toby OpenAI-compatible endpoint for the ask_toby tool."""
+    live_cfg = cfg.live
+    url = (live_cfg.toby_url or cfg.incoming.hermes_url or "http://192.168.68.129:8642/v1/chat/completions").strip()
+    if not url.endswith("/chat/completions"):
+        url = url.rstrip("/") + "/chat/completions"
+    model = (live_cfg.toby_model or cfg.incoming.hermes_model or "ayaan").strip()
+    key_env = (live_cfg.toby_api_key_env or cfg.incoming.api_key_env or "HERMES_API_SERVER_KEY").strip()
+    api_key = os.environ.get(key_env, "").strip()
+    if not api_key:
+        return f"Toby is currently unreachable (missing {key_env})."
+
+    session_id = (live_cfg.toby_session_id or cfg.llm.session_id or "pickup-live-20261225").strip()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if session_id:
+        headers["X-Hermes-Session-Id"] = session_id
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are Toby, Ayaan's assistant. Answer concisely in 1-2 short natural "
+                    "spoken sentences because a live voice agent will relay your reply on a phone call."
+                ),
+            },
+            {"role": "user", "content": question},
+        ],
+        "temperature": 0.3,
+        "model_options": {"reasoning": {"enabled": False}},
+    }
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    except requests.RequestException as exc:
+        log.warning("ask_toby request failed: %s", exc)
+        return f"Could not reach Toby right now: {exc}"
+    if r.status_code != 200:
+        log.warning("ask_toby HTTP %s: %s", r.status_code, r.text[:200])
+        return f"Toby returned an error (HTTP {r.status_code})."
+    try:
+        content = r.json()["choices"][0]["message"]["content"]
+        return str(content).strip() or "Toby had no answer."
+    except Exception as exc:
+        log.warning("ask_toby bad response: %s", exc)
+        return "Toby returned an unreadable response."
+
+
+def _bidi_setup_payload(cfg: Config, model: str, greeting: str = "") -> dict[str, Any]:
+    voice = (cfg.live.voice or "Aoede").strip()
+    setup: dict[str, Any] = {
+        "model": model,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice,
+                    }
+                }
+            },
+        },
+        "systemInstruction": {
+            "parts": [{"text": build_live_system_instruction(cfg, greeting=greeting, duplex=False)}]
+        },
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+    }
+    if cfg.live.enable_toby_tool:
+        setup["tools"] = [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "ask_toby",
+                        "description": (
+                            "Ask Toby (Ayaan's personal AI assistant) for information about Ayaan, "
+                            "his schedule, messages, preferences, or to take an action."
+                        ),
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "question": {
+                                    "type": "STRING",
+                                    "description": "The question or request to ask Toby.",
+                                }
+                            },
+                            "required": ["question"],
+                        },
+                    }
+                ]
+            }
+        ]
+    return {"setup": setup}
+
+
+def _interactions_create_payload(cfg: Config, model: str, greeting: str = "") -> dict[str, Any]:
+    voice = (cfg.live.duplex_voice or "Fola").strip()
+    language = (cfg.live.language or "en-US").strip()
+    gen_cfg: dict[str, Any] = {
+        "speech_config": [{"voice": voice, "language": language}],
+        "audio_config": {"input_stream": f"audio/pcm;rate={LIVE_IN_RATE}"},
+    }
+    if cfg.live.thinking_level:
+        gen_cfg["thinking_level"] = cfg.live.thinking_level
+    payload: dict[str, Any] = {
+        "event_type": "interaction.create",
+        "model": model,
+        "store": False,
+        "system_instruction": build_live_system_instruction(cfg, greeting=greeting, duplex=True),
+        "generation_config": gen_cfg,
+    }
+    if cfg.live.enable_toby_tool:
+        payload["tools"] = [
+            {
+                "type": "function",
+                "name": "ask_toby",
+                "description": (
+                    "Ask Toby (Ayaan's personal AI assistant) for information about Ayaan, "
+                    "his schedule, messages, preferences, or to take an action."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "The question or request to ask Toby.",
+                        }
+                    },
+                    "required": ["question"],
+                },
+            }
+        ]
+    return payload
+
+
+class _PlaybackWorker:
+    """Dedicated playback thread so audio.write() never blocks WebSocket I/O."""
+
+    def __init__(self, audio: AudioIO):
+        self.audio = audio
+        self._q: queue.Queue[np.ndarray | None] = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="pickup-live-play", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def enqueue(self, samples: np.ndarray) -> None:
+        if samples.size and not self._stop.is_set():
+            self._q.put(samples)
+
+    def clear(self) -> None:
+        """Drop queued audio immediately on barge-in / interruption."""
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def close(self) -> None:
+        self._stop.set()
+        self.clear()
+        self._q.put(None)
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            try:
+                self.audio.write(item)
+            except Exception as exc:
+                log.warning("live audio write failed: %s", exc)
+                break
+
+
+class GeminiLiveSession:
+    """Runs a full-duplex Gemini Live voice call over an existing AudioIO stream."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        backend_id: str,
+        audio: AudioIO,
+        *,
+        on_turn: Callable[[LiveTurn], None] | None = None,
+        phone_state_fn: Callable[[], tuple[str, str]] | None = None,
+        toby_fn: Callable[[str], str] | None = None,
+        ws_factory: Callable[..., Any] | None = None,
+    ):
+        if backend_id not in LIVE_BACKEND_MODELS:
+            raise LiveError(f"unknown live backend: {backend_id!r}")
+        self.cfg = cfg
+        self.backend_id = backend_id
+        self.protocol, self.model = LIVE_BACKEND_MODELS[backend_id]
+        self.audio = audio
+        self.on_turn = on_turn
+        self.phone_state_fn = phone_state_fn
+        self.toby_fn = toby_fn or (lambda q: query_toby_brain(cfg, q))
+        self.ws_factory = ws_factory
+
+    def _api_key(self) -> str:
+        env_name = (self.cfg.live.api_key_env or "GEMINI_API_KEY").strip()
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            raise LiveError(f"{self.backend_id} unavailable: missing {env_name}")
+        return key
+
+    def run(self, greeting: str = "") -> LiveSessionResult:
+        return asyncio.run(self._run_async(greeting=greeting))
+
+    async def _open_ws(self, key: str):
+        if self.ws_factory is not None:
+            return self.ws_factory(self.protocol, key)
+        import aiohttp
+
+        if self.protocol == "interactions":
+            url = INTERACTIONS_LIVE_WS_URL
+            headers = {"x-goog-api-key": key}
+        else:
+            url = f"{BIDI_WS_URL}?key={key}"
+            headers = {}
+
+        session = aiohttp.ClientSession()
+        try:
+            ws = await session.ws_connect(url, headers=headers, timeout=20, heartbeat=20.0)
+        except Exception:
+            await session.close()
+            raise
+        return _AiohttpWsWrapper(session, ws)
+
+    async def _run_async(self, greeting: str = "") -> LiveSessionResult:
+        result = LiveSessionResult()
+        started = time.monotonic()
+        key = self._api_key()
+
+        ws_ctx = await self._open_ws(key)
+        playback = _PlaybackWorker(self.audio)
+        playback.start()
+
+        stop_evt = asyncio.Event()
+        last_activity = [time.monotonic()]
+        active_tools = [0]
+        ws_send_lock = asyncio.Lock()
+
+        async def send_json(obj: dict[str, Any]) -> None:
+            async with ws_send_lock:
+                await ws_ctx.send_json(obj)
+
+        def record_turn(caller_text: str, bot_text: str) -> None:
+            c = (caller_text or "").strip()
+            b = (bot_text or "").strip()
+            if not c and not b:
+                return
+            turn = LiveTurn(caller=c, bot=b)
+            result.turns.append(turn)
+            if self.on_turn:
+                try:
+                    self.on_turn(turn)
+                except Exception:
+                    pass
+
+        try:
+            # 1. Handshake
+            if self.protocol == "interactions":
+                await send_json(_interactions_create_payload(self.cfg, self.model, greeting=greeting))
+            else:
+                await send_json(_bidi_setup_payload(self.cfg, self.model, greeting=greeting))
+
+            msg = await asyncio.wait_for(ws_ctx.receive_json(), timeout=20.0)
+            if msg is None:
+                result.end_reason = "remote_close"
+                result.error = "WebSocket closed before setup completed"
+                return result
+            if self.protocol == "interactions":
+                if msg.get("event_type") == "error":
+                    err = msg.get("error", {})
+                    result.end_reason = "error"
+                    result.error = f"{err.get('code', 'error')}: {err.get('message', str(err))}"
+                    log.error("Gemini Live Duplex setup error: %s", result.error)
+                    return result
+                if msg.get("event_type") != "interaction.created":
+                    log.warning("Unexpected first duplex event: %s", msg.get("event_type"))
+                result.setup_ok = True
+                log.info("live duplex connected (%s, id=%s)", self.model, msg.get("interaction_id", ""))
+            else:
+                if "setupComplete" not in msg:
+                    log.warning("Unexpected first bidi message: %s", list(msg.keys()))
+                result.setup_ok = True
+                log.info("live bidi connected (%s)", self.model)
+                if greeting:
+                    await send_json({
+                        "clientContent": {
+                            "turns": [
+                                {
+                                    "role": "user",
+                                    "parts": [{"text": f"The call just connected. Greet the caller by saying: {greeting}"}],
+                                }
+                            ],
+                            "turnComplete": True,
+                        }
+                    })
+
+            last_activity[0] = time.monotonic()
+
+            # 2. Audio capture task (dedicated thread -> asyncio queue)
+            in_q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=32)
+            loop = asyncio.get_running_loop()
+            cap_stop = threading.Event()
+            chunk_frames = max(160, int(self.audio.in_rate * DEFAULT_CHUNK_MS / 1000))
+
+            def _capture_thread() -> None:
+                while not cap_stop.is_set():
+                    try:
+                        chunk = self.audio.read(chunk_frames)
+                    except Exception as exc:
+                        log.warning("live audio read failed: %s", exc)
+                        break
+                    if cap_stop.is_set():
+                        break
+                    try:
+                        loop.call_soon_threadsafe(_put_drop_oldest, in_q, chunk)
+                    except RuntimeError:
+                        break
+
+            cap_thread = threading.Thread(target=_capture_thread, name="pickup-live-cap", daemon=True)
+            cap_thread.start()
+
+            async def sender_loop() -> None:
+                vad_thresh = getattr(self.cfg.vad, "energy", 0.004)
+                while not stop_evt.is_set():
+                    try:
+                        chunk = await asyncio.wait_for(in_q.get(), timeout=0.2)
+                    except asyncio.TimeoutError:
+                        # For duplex-1, keep feeding silence if capture is momentarily dry
+                        if self.protocol == "interactions" and not stop_evt.is_set():
+                            silent = np.zeros(int(LIVE_IN_RATE * 0.1), dtype=np.float32)
+                            b64 = float32_to_pcm16_b64(silent, LIVE_IN_RATE)
+                            await send_json({"event_type": "input.audio.append", "data": b64})
+                        continue
+                    if chunk.size:
+                        level = float(np.sqrt(np.mean(chunk * chunk)))
+                        if level >= vad_thresh:
+                            last_activity[0] = time.monotonic()
+                    b64 = float32_to_pcm16_b64(chunk, self.audio.in_rate)
+                    if self.protocol == "interactions":
+                        await send_json({"event_type": "input.audio.append", "data": b64})
+                    else:
+                        await send_json({
+                            "realtimeInput": {
+                                "audio": {
+                                    "mimeType": f"audio/pcm;rate={LIVE_IN_RATE}",
+                                    "data": b64,
+                                }
+                            }
+                        })
+
+            async def handle_tool_call(call_id: str, name: str, args: dict[str, Any]) -> None:
+                active_tools[0] += 1
+                last_activity[0] = time.monotonic()
+                try:
+                    if name == "ask_toby":
+                        question = str((args or {}).get("question") or "").strip()
+                        log.info("tool ask_toby(%r)", question)
+                        answer = await asyncio.to_thread(self.toby_fn, question)
+                        log.info("tool ask_toby -> %s", answer[:160])
+                        tool_res = {"answer": answer}
+                    else:
+                        tool_res = {"error": f"unknown tool: {name}"}
+
+                    if not stop_evt.is_set():
+                        if self.protocol == "interactions":
+                            await send_json({
+                                "event_type": "function_result",
+                                "call_id": call_id,
+                                "name": name,
+                                "result": tool_res,
+                            })
+                        else:
+                            await send_json({
+                                "toolResponse": {
+                                    "functionResponses": [
+                                        {
+                                            "id": call_id,
+                                            "name": name,
+                                            "response": tool_res,
+                                        }
+                                    ]
+                                }
+                            })
+                        last_activity[0] = time.monotonic()
+                except Exception as exc:
+                    log.warning("tool %s failed: %s", name, exc)
+                finally:
+                    active_tools[0] = max(0, active_tools[0] - 1)
+
+            tool_tasks: set[asyncio.Task] = set()
+
+            def spawn_tool(call_id: str, name: str, args: dict[str, Any]) -> None:
+                t = asyncio.create_task(handle_tool_call(call_id, name, args))
+                tool_tasks.add(t)
+                t.add_done_callback(tool_tasks.discard)
+
+            async def receiver_loop() -> None:
+                # Transcript buffers
+                bidi_in_buf: list[str] = []
+                bidi_out_buf: list[str] = []
+                # Duplex transcript tracking: transcript_id -> (source, parts)
+                duplex_tr: dict[str, tuple[str, list[str]]] = {}
+                pending_caller: list[str] = []
+
+                while not stop_evt.is_set():
+                    try:
+                        data = await asyncio.wait_for(ws_ctx.receive_json(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    if data is None:
+                        if result.end_reason == "unknown":
+                            result.end_reason = "remote_close"
+                        stop_evt.set()
+                        break
+
+                    if self.protocol == "interactions":
+                        et = data.get("event_type", "")
+                        if et == "error":
+                            err = data.get("error", {})
+                            result.end_reason = "error"
+                            result.error = f"{err.get('code', 'error')}: {err.get('message', str(err))}"
+                            log.error("Gemini Live Duplex error: %s", result.error)
+                            stop_evt.set()
+                            break
+                        elif et == "output.audio.append":
+                            b64 = data.get("data") or ""
+                            if b64:
+                                last_activity[0] = time.monotonic()
+                                if result.ttfa_s is None:
+                                    result.ttfa_s = time.monotonic() - started
+                                samples = pcm16_b64_to_float32(b64, self.audio.out_rate)
+                                result.audio_bytes_out += len(base64.b64decode(b64))
+                                playback.enqueue(samples)
+                        elif et in ("output.audio.cancel", "output.audio.interrupted"):
+                            playback.clear()
+                            last_activity[0] = time.monotonic()
+                        elif et == "output.transcript.start":
+                            tid = str(data.get("transcript_id") or "")
+                            src = str(data.get("source") or "model")
+                            duplex_tr[tid] = (src, [])
+                        elif et == "output.transcript.delta":
+                            tid = str(data.get("transcript_id") or "")
+                            txt = str(data.get("text") or data.get("delta") or "")
+                            if tid in duplex_tr and txt:
+                                duplex_tr[tid][1].append(txt)
+                                last_activity[0] = time.monotonic()
+                        elif et == "output.transcript.stop":
+                            tid = str(data.get("transcript_id") or "")
+                            entry = duplex_tr.pop(tid, None)
+                            if entry:
+                                src, parts = entry
+                                text = "".join(parts).strip()
+                                if text:
+                                    if src == "user":
+                                        log.info("caller: %s", text)
+                                        pending_caller.append(text)
+                                    else:
+                                        log.info("bot: %s", text)
+                                        c_text = " ".join(pending_caller).strip()
+                                        pending_caller.clear()
+                                        record_turn(c_text, text)
+                        elif et == "function_call":
+                            call_id = str(data.get("call_id") or data.get("id") or "")
+                            name = str(data.get("name") or "")
+                            args = data.get("arguments") or data.get("args") or {}
+                            if isinstance(args, str):
+                                try:
+                                    args = json.loads(args)
+                                except Exception:
+                                    args = {"question": args}
+                            if name:
+                                spawn_tool(call_id, name, args)
+                        elif et in ("interaction.completed", "interaction.cancelled", "go_away"):
+                            result.end_reason = "go_away" if et == "go_away" else "remote_close"
+                            stop_evt.set()
+                            break
+                    else:
+                        # BidiGenerateContent protocol
+                        if "goAway" in data:
+                            log.info("Gemini Live goAway: %s", data["goAway"])
+                            result.end_reason = "go_away"
+                            stop_evt.set()
+                            break
+
+                        tc = data.get("toolCall")
+                        if tc and isinstance(tc.get("functionCalls"), list):
+                            for fc in tc["functionCalls"]:
+                                spawn_tool(
+                                    str(fc.get("id") or ""),
+                                    str(fc.get("name") or ""),
+                                    fc.get("args") or {},
+                                )
+
+                        sc = data.get("serverContent") or {}
+                        if sc.get("interrupted"):
+                            playback.clear()
+                            last_activity[0] = time.monotonic()
+
+                        in_tr = sc.get("inputTranscription")
+                        if isinstance(in_tr, dict) and in_tr.get("text"):
+                            bidi_in_buf.append(str(in_tr["text"]))
+                            last_activity[0] = time.monotonic()
+
+                        out_tr = sc.get("outputTranscription")
+                        if isinstance(out_tr, dict) and out_tr.get("text"):
+                            bidi_out_buf.append(str(out_tr["text"]))
+                            last_activity[0] = time.monotonic()
+
+                        mt = sc.get("modelTurn") or {}
+                        for part in mt.get("parts") or []:
+                            inline = part.get("inlineData")
+                            if isinstance(inline, dict) and inline.get("data"):
+                                mime = str(inline.get("mimeType") or "")
+                                if "audio" in mime or not mime:
+                                    b64 = inline["data"]
+                                    last_activity[0] = time.monotonic()
+                                    if result.ttfa_s is None:
+                                        result.ttfa_s = time.monotonic() - started
+                                    samples = pcm16_b64_to_float32(b64, self.audio.out_rate)
+                                    result.audio_bytes_out += len(base64.b64decode(b64))
+                                    playback.enqueue(samples)
+                            elif "text" in part and part["text"] and not out_tr:
+                                bidi_out_buf.append(str(part["text"]))
+
+                        if sc.get("turnComplete"):
+                            c_text = "".join(bidi_in_buf).strip()
+                            b_text = "".join(bidi_out_buf).strip()
+                            bidi_in_buf.clear()
+                            bidi_out_buf.clear()
+                            if c_text:
+                                log.info("caller: %s", c_text)
+                            if b_text:
+                                log.info("bot: %s", b_text)
+                            record_turn(c_text, b_text)
+
+                # Flush any remaining caller text
+                if pending_caller:
+                    record_turn(" ".join(pending_caller).strip(), "")
+
+            async def watchdog_loop() -> None:
+                max_s = float(self.cfg.call.max_seconds or 240.0)
+                idle_s = float(self.cfg.live.silence_hangup_s or self.cfg.call.idle_hangup_s or 0.0)
+                poll_s = max(0.5, float(self.cfg.live.phone_poll_s or 1.5))
+                last_poll = 0.0
+                saw_active = False
+
+                while not stop_evt.is_set():
+                    now = time.monotonic()
+                    if now - started >= max_s:
+                        result.end_reason = "max_duration"
+                        stop_evt.set()
+                        break
+                    if idle_s > 0 and active_tools[0] == 0 and (now - last_activity[0]) >= idle_s:
+                        result.end_reason = "idle"
+                        stop_evt.set()
+                        break
+                    if self.phone_state_fn is not None and (now - last_poll) >= poll_s:
+                        last_poll = now
+                        try:
+                            state, _detail = await asyncio.to_thread(self.phone_state_fn)
+                        except Exception:
+                            state = "unknown"
+                        if state == "active":
+                            saw_active = True
+                        elif state != "unknown" and (saw_active or (now - started) >= 3.0):
+                            log.info("phone_state=%s; ending live session", state)
+                            result.end_reason = "remote_hangup"
+                            stop_evt.set()
+                            break
+                    await asyncio.sleep(0.2)
+
+            tasks = [
+                asyncio.create_task(sender_loop(), name="live-sender"),
+                asyncio.create_task(receiver_loop(), name="live-receiver"),
+                asyncio.create_task(watchdog_loop(), name="live-watchdog"),
+            ]
+            try:
+                await stop_evt.wait()
+            finally:
+                cap_stop.set()
+                for t in tasks:
+                    t.cancel()
+                for t in list(tool_tasks):
+                    t.cancel()
+                await asyncio.gather(*tasks, *tool_tasks, return_exceptions=True)
+                cap_thread.join(timeout=1.5)
+                if self.protocol == "interactions":
+                    try:
+                        await send_json({"event_type": "interaction.complete"})
+                    except Exception:
+                        pass
+        finally:
+            playback.close()
+            try:
+                await ws_ctx.close()
+            except Exception:
+                pass
+            result.duration_s = time.monotonic() - started
+        return result
+
+
+def _put_drop_oldest(q: asyncio.Queue, item: Any) -> None:
+    if q.full():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+class _AiohttpWsWrapper:
+    """Thin adapter around aiohttp ClientWebSocketResponse for clean mocking in tests."""
+
+    def __init__(self, session: Any, ws: Any):
+        self._session = session
+        self._ws = ws
+
+    async def send_json(self, obj: dict[str, Any]) -> None:
+        await self._ws.send_json(obj)
+
+    async def receive_json(self) -> dict[str, Any] | None:
+        import aiohttp
+
+        msg = await self._ws.receive()
+        if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+            raw = msg.data.decode("utf-8", "replace") if isinstance(msg.data, bytes) else msg.data
+            return json.loads(raw)
+        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
+            if msg.data or msg.extra:
+                log.info("live ws closed: code=%s reason=%s", msg.data, msg.extra)
+            return None
+        if msg.type == aiohttp.WSMsgType.ERROR:
+            log.error("live ws error: %s", self._ws.exception())
+            return None
+        return None
+
+    async def close(self) -> None:
+        try:
+            await self._ws.close()
+        finally:
+            await self._session.close()
+
+
+def smoke_test_live(cfg: Config, backend_id: str = "gemini_live_duplex_1",
+                    duration_s: float = 6.0) -> LiveSessionResult:
+    """Network smoke test without a phone call: connect, verify setup, receive audio."""
+    from .audio import FileIO
+
+    silent = np.zeros(int(LIVE_IN_RATE * (duration_s + 2.0)), dtype=np.float32)
+    audio = FileIO(silent, in_rate=LIVE_IN_RATE, out_rate=LIVE_OUT_RATE)
+    audio.start()
+
+    test_cfg = Config()
+    test_cfg.live = cfg.live
+    test_cfg.call.max_seconds = duration_s
+    test_cfg.call.idle_hangup_s = duration_s + 5.0
+    test_cfg.live.silence_hangup_s = 0.0
+
+    sess = GeminiLiveSession(test_cfg, backend_id, audio)
+    try:
+        return sess.run(greeting="Hello, this is Toby calling on behalf of Ayaan.")
+    finally:
+        audio.close()

@@ -1,11 +1,12 @@
-"""pickup CLI: doctor | devices | say | call"""
+"""pickup CLI: doctor | devices | say | voices | use | brains | brain | selftest | call"""
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 
-from .config import load_config
+from .config import load_config, update_config_file
 
 
 def _cmd_doctor(args) -> int:
@@ -26,7 +27,10 @@ def _cmd_say(args) -> int:
     tts = build_tts(cfg)
     audio = build_audio(cfg)
     text = " ".join(args.text)
-    samples = tts.synthesize(text)
+    try:
+        samples = tts.synthesize(text)
+    finally:
+        tts.close()
     print(f"tts: {len(samples)} samples = {len(samples) / tts.out_rate:.2f}s")
     if args.file:
         from .audio import write_wav
@@ -41,32 +45,253 @@ def _cmd_say(args) -> int:
     return 0
 
 
-def _cmd_selftest(args) -> int:
-    """Full offline loop: fake caller WAV -> VAD -> Groq STT -> LLM -> edge TTS -> wav."""
-    import numpy as np
-    from .audio import FileIO, resample, write_wav
-    from .session import CallSession
-    from .telephony import MockDialer
-    from .tts import EdgeTts
+def _smoke_test_tts_backend(cfg, backend_id: str, out_wav: str | None = None,
+                            strict: bool = False) -> tuple[str, str]:
+    """Smoke-test a single TTS backend offline. Returns (status, detail) where status in PASS|SKIP|FAIL."""
+    from .audio import write_wav
+    from .session import build_tts
+    from .tts import TTS_SPECS, check_tts_backend
+
+    if backend_id == "silent":
+        avail, reason = True, "ready"
+    else:
+        avail, reason = check_tts_backend(
+            backend_id,
+            worker_python=cfg.tts.worker_python,
+            ref_audio=cfg.tts.ref_audio,
+        )
+    if not avail:
+        return ("FAIL" if strict else "SKIP"), reason
+    if backend_id == "edge":
+        return "SKIP", "cloud backend (skipped in offline smoke test)"
+    if backend_id in ("gemini_live_1", "gemini_live_duplex_1"):
+        return "SKIP", "live S2S backend (skipped in offline TTS smoke test)"
+
+    test_cfg = load_config(None)
+    test_cfg.audio.out_rate = cfg.audio.out_rate
+    test_cfg.tts.backend = backend_id
+    test_cfg.tts.worker_python = cfg.tts.worker_python
+    test_cfg.tts.ref_audio = cfg.tts.ref_audio
+    spec = TTS_SPECS.get(backend_id)
+    if spec:
+        test_cfg.tts.voice = spec.default_voice
+        test_cfg.tts.voice_hi = spec.default_voice_hi
+
+    phrase = "हाँ बिल्कुल, मैं अभी कॉल करता हूँ।" if backend_id == "f5" else "Hello from Pickup."
+    tts = build_tts(test_cfg)
+    try:
+        samples = tts.synthesize(phrase)
+    except Exception as exc:
+        return "FAIL", str(exc)
+    finally:
+        tts.close()
+    if samples is None or len(samples) == 0:
+        return "FAIL", "returned 0 samples"
+    dur = len(samples) / float(tts.out_rate)
+    if out_wav:
+        write_wav(out_wav, samples, tts.out_rate)
+    return "PASS", f"{len(samples)} samples ({dur:.2f}s @ {tts.out_rate} Hz)"
+
+
+def _cmd_voices(args) -> int:
+    from .tts import TTS_SPECS, check_tts_backend, format_menu_label
 
     cfg = load_config(args.config)
+    current = cfg.tts.backend
+    rows = []
+    for spec_id, spec in TTS_SPECS.items():
+        avail, reason = check_tts_backend(
+            spec_id,
+            worker_python=cfg.tts.worker_python,
+            ref_audio=cfg.tts.ref_audio,
+        )
+        rows.append({
+            "id": spec.id,
+            "label": spec.label,
+            "menu_label": format_menu_label(spec, avail, reason),
+            "kind": spec.kind,
+            "active": spec.id == current,
+            "available": avail,
+            "wired": spec.wired,
+            "reason": reason,
+            "default_voice": spec.default_voice,
+            "default_voice_hi": spec.default_voice_hi,
+            "notes": spec.notes,
+        })
+
+    if args.json:
+        print(json.dumps({"current": current, "voices": rows}, indent=2))
+        return 0
+
+    for r in rows:
+        mark = "*" if r["active"] else " "
+        status = "ok" if r["available"] else r["reason"]
+        print(f" {mark} {r['id']:<21} {r['label']:<22} [{r['kind']}]  {status}")
+
+    if args.test:
+        print("\nOffline TTS smoke tests:")
+        failures = 0
+        for r in rows:
+            status, detail = _smoke_test_tts_backend(cfg, r["id"])
+            print(f"  [{status:<4}] {r['id']:<21} {detail}")
+            if status == "FAIL":
+                failures += 1
+        return 1 if failures else 0
+    return 0
+
+
+def _cmd_use(args) -> int:
+    from .tts import TTS_SPECS, check_tts_backend
+
+    target = args.id.strip()
+    if target not in TTS_SPECS:
+        valid = ", ".join(TTS_SPECS.keys())
+        print(f"unknown voice/backend: {target!r} (valid: {valid})", file=sys.stderr)
+        return 2
+    spec = TTS_SPECS[target]
+    cfg = load_config(args.config)
+    updates = {"backend": spec.id}
+    if not args.keep_voices and spec.kind == "tts":
+        updates["voice"] = spec.default_voice
+        updates["voice_hi"] = spec.default_voice_hi
+    written = update_config_file({"tts": updates}, args.config)
+    avail, reason = check_tts_backend(
+        spec.id,
+        worker_python=cfg.tts.worker_python,
+        ref_audio=cfg.tts.ref_audio,
+    )
+    msg = f"tts.backend = {spec.id} ({spec.label}) -> {written}"
+    if not avail:
+        msg += f"  [WARNING: {reason}]"
+    print(msg)
+    return 0
+
+
+def _cmd_brains(args) -> int:
+    from .llm import BRAIN_SPECS, active_brain_id, brain_availability
+
+    cfg = load_config(args.config)
+    current = active_brain_id(cfg.llm)
+    rows = []
+    for spec_id, spec in BRAIN_SPECS.items():
+        avail, reason = brain_availability(spec)
+        if avail:
+            menu_label = spec.label
+        elif "needs " in reason:
+            menu_label = f"{spec.label} (needs key)"
+        else:
+            menu_label = f"{spec.label} (not wired yet)"
+        rows.append({
+            "id": spec.id,
+            "label": spec.label,
+            "menu_label": menu_label,
+            "backend": spec.backend,
+            "model": spec.model,
+            "active": spec.id == current,
+            "available": avail,
+            "wired": spec.wired,
+            "reason": reason,
+            "api_key_env": spec.api_key_env,
+        })
+
+    if args.json:
+        print(json.dumps({"current": current, "brains": rows}, indent=2))
+        return 0
+
+    for r in rows:
+        mark = "*" if r["active"] else " "
+        status = "ok" if r["available"] else r["reason"]
+        print(f" {mark} {r['id']:<21} {r['label']:<36} {status}")
+    return 0
+
+
+def _cmd_brain(args) -> int:
+    from .llm import BRAIN_SPECS, brain_availability
+
+    target = args.id.strip()
+    if target not in BRAIN_SPECS:
+        valid = ", ".join(BRAIN_SPECS.keys())
+        print(f"unknown brain: {target!r} (valid: {valid})", file=sys.stderr)
+        return 2
+    spec = BRAIN_SPECS[target]
+    # Load env file so availability check sees ~/.config/pickup/env
+    load_config(args.config)
+    updates: dict = {
+        "backend": spec.backend,
+        "api_key_env": spec.api_key_env,
+        "model": spec.model,
+    }
+    if spec.base_url:
+        updates["base_url"] = spec.base_url
+    updates["session_id"] = spec.session_id
+    updates["model_options"] = spec.model_options or {}
+    updates["extra_body"] = spec.extra_body or {}
+    written = update_config_file({"llm": updates}, args.config)
+    avail, reason = brain_availability(spec)
+    msg = f"llm = {spec.id} ({spec.label}) -> {written}"
+    if not avail:
+        msg += f"  [WARNING: {reason}]"
+    print(msg)
+    return 0
+
+
+def _cmd_selftest(args) -> int:
+    """Offline end-to-end loop (FileIO + ScriptedStt + EchoLlm + SilentTts), or --tts / --live."""
+    import numpy as np
+    from .audio import FileIO, resample, write_wav
+    from .llm import EchoLlm
+    from .session import CallSession
+    from .stt import ScriptedStt
+    from .telephony import MockDialer
+    from .tts import EdgeTts, SilentTts
+
+    cfg = load_config(args.config)
+
+    if args.tts:
+        status, detail = _smoke_test_tts_backend(cfg, args.tts, out_wav=args.out)
+        print(f"selftest --tts {args.tts}: [{status}] {detail}")
+        if status == "PASS" and args.out:
+            print(f"tts audio -> {args.out}")
+        return 1 if status == "FAIL" else 0
+
     line = args.line or "Hello, I would like to book a table for four people at eight o'clock tonight."
-    caller_voice = EdgeTts(args.caller_voice, "+0%", 24000)
-    caller_24 = caller_voice.synthesize(line)
-    caller_16 = resample(caller_24, 24000, cfg.audio.in_rate)
-    pad = lambda s: np.zeros(int(cfg.audio.in_rate * s), dtype=np.float32)
-    caller = np.concatenate([pad(0.4), caller_16, pad(1.2)])
-    cfg.audio.in_rate = cfg.audio.in_rate
-    cfg.call.idle_hangup_s = 1.2
-    cfg.call.listen_timeout_s = 1.5
-    audio = FileIO(caller, in_rate=cfg.audio.in_rate, out_rate=cfg.audio.out_rate)
-    sess = CallSession(cfg, audio=audio, dialer=MockDialer())
-    res = sess.run(number=None, greeting="Hello, this is Toby.")
+
+    if args.live:
+        caller_voice = EdgeTts(args.caller_voice, "+0%", 24000)
+        caller_24 = caller_voice.synthesize(line)
+        caller_16 = resample(caller_24, 24000, cfg.audio.in_rate)
+        pad = lambda s: np.zeros(int(cfg.audio.in_rate * s), dtype=np.float32)
+        caller = np.concatenate([pad(0.4), caller_16, pad(1.2)])
+        cfg.call.idle_hangup_s = 1.2
+        cfg.call.listen_timeout_s = 1.5
+        audio = FileIO(caller, in_rate=cfg.audio.in_rate, out_rate=cfg.audio.out_rate)
+        sess = CallSession(cfg, audio=audio, dialer=MockDialer())
+        res = sess.run(number=None, greeting="Hello, this is Toby.")
+    else:
+        sr = cfg.audio.in_rate
+        t = np.arange(int(sr * 0.9), dtype=np.float32) / sr
+        speech_tone = (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        pad = lambda s: np.zeros(int(sr * s), dtype=np.float32)
+        caller = np.concatenate([pad(0.3), speech_tone, pad(1.5)])
+        cfg.vad.silence_s = 0.5
+        cfg.call.idle_hangup_s = 1.0
+        cfg.call.listen_timeout_s = 1.5
+        audio = FileIO(caller, in_rate=sr, out_rate=cfg.audio.out_rate)
+        sess = CallSession(
+            cfg,
+            audio=audio,
+            stt=ScriptedStt([line]),
+            llm=EchoLlm(),
+            tts=SilentTts(cfg.audio.out_rate),
+            dialer=MockDialer(),
+        )
+        res = sess.run(number=None, greeting="Hello, this is Toby.")
+
     print(f"selftest: {len(res.turns)} turn(s), end_reason={res.end_reason}, {res.duration_s:.1f}s")
-    for t in res.turns:
-        print(f"  caller: {t.caller!r}")
-        print(f"     bot: {t.bot!r}")
-    if audio.spoken.size:
+    for turn in res.turns:
+        print(f"  caller: {turn.caller!r}")
+        print(f"     bot: {turn.bot!r}")
+    if audio.spoken.size and args.out:
         write_wav(args.out, audio.spoken, cfg.audio.out_rate)
         print(f"bot audio -> {args.out} ({audio.spoken.size / cfg.audio.out_rate:.1f}s)")
     return 0 if res.turns else 1
@@ -176,9 +401,30 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--file", help="write a wav instead of playing")
     s.set_defaults(fn=_cmd_say)
 
-    t = sub.add_parser("selftest", help="offline end-to-end: fake caller wav -> stt -> llm -> tts -> wav")
+    v = sub.add_parser("voices", help="list available TTS/live backends and active selection")
+    v.add_argument("--json", action="store_true", help="emit JSON (used by Pickup.app)")
+    v.add_argument("--test", action="store_true", help="offline smoke-test all available local TTS backends")
+    v.set_defaults(fn=_cmd_voices)
+
+    for alias in ("use", "voice"):
+        u = sub.add_parser(alias, help="switch active TTS backend in config.toml")
+        u.add_argument("id", help="backend id: edge | kokoro | kitten | chatterbox | f5 | gemini_live_1 | gemini_live_duplex_1")
+        u.add_argument("--keep-voices", action="store_true", help="keep existing tts.voice / tts.voice_hi")
+        u.set_defaults(fn=_cmd_use)
+
+    bs = sub.add_parser("brains", help="list available LLM/brain presets and active selection")
+    bs.add_argument("--json", action="store_true", help="emit JSON (used by Pickup.app)")
+    bs.set_defaults(fn=_cmd_brains)
+
+    b = sub.add_parser("brain", help="switch active LLM/brain preset in config.toml")
+    b.add_argument("id", help="brain id: hermes | nvidia | gemini_live_1 | gemini_live_duplex_1")
+    b.set_defaults(fn=_cmd_brain)
+
+    t = sub.add_parser("selftest", help="offline end-to-end loop (or --tts <backend> / --live)")
     t.add_argument("--line", default=None, help="what the fake caller says")
     t.add_argument("--caller-voice", default="en-IN-PrabhatNeural")
+    t.add_argument("--tts", default=None, help="offline smoke-test a specific TTS backend")
+    t.add_argument("--live", action="store_true", help="run networked selftest using Edge TTS + Groq + LLM")
     t.add_argument("--out", default="selftest_out.wav")
     t.set_defaults(fn=_cmd_selftest)
 

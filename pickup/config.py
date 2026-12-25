@@ -36,7 +36,7 @@ class AudioConfig:
 class VadConfig:
     energy: float = 0.004
     speech_start_blocks: int = 3
-    silence_s: float = 0.8
+    silence_s: float = 0.5
     min_speech_s: float = 0.25
     max_utterance_s: float = 30.0
 
@@ -52,7 +52,7 @@ class SttConfig:
 
 @dataclass
 class LlmConfig:
-    backend: str = "openai_compat"  # openai_compat | echo
+    backend: str = "openai_compat"  # openai_compat | nvidia | echo | gemini_live_1 | gemini_live_duplex_1
     base_url: str = "https://opencode.ai/zen/go/v1"
     model: str = "deepseek-v4.1-flash"
     api_key_env: str = "OPENCODE_GO_API_KEY"
@@ -65,13 +65,22 @@ class LlmConfig:
     max_history: int = 16
     # Extra request headers (some gateways want a session id or browser User-Agent).
     headers: dict[str, str] = field(default_factory=dict)
+    # Hermes API session continuation (sends X-Hermes-Session-Id; omits local history).
+    session_id: str = ""
+    # Optional extra model_options dict passed in the JSON request body.
+    model_options: dict[str, Any] = field(default_factory=dict)
+    # Optional extra top-level JSON fields merged into the chat-completions payload.
+    extra_body: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class TtsConfig:
-    backend: str = "edge"  # edge | silent
+    backend: str = "edge"  # edge | kokoro | kitten | chatterbox | f5 | silent | gemini_live_1 | gemini_live_duplex_1
     voice: str = "en-IN-NeerjaNeural"
+    voice_hi: str = ""  # used automatically when the reply contains Devanagari
     rate: str = "+0%"
+    worker_python: str = "~/tts-eval/venv/bin/python"
+    ref_audio: str = ""  # optional reference wav for zero-shot engines (chatterbox, f5)
 
 
 @dataclass
@@ -95,6 +104,23 @@ class IncomingConfig:
 
 
 @dataclass
+class LiveConfig:
+    api_key_env: str = "GEMINI_API_KEY"
+    voice: str = "Aoede"  # default voice for gemini-live-1 (BidiGenerateContent)
+    duplex_voice: str = "Fola"  # default voice for gemini-live-duplex-1 (Interactions Live)
+    language: str = "en-US"
+    thinking_level: str = ""
+    system: str = ""  # optional override; empty uses Toby live phone persona
+    toby_url: str = "http://192.168.68.129:8642/v1/chat/completions"
+    toby_model: str = "ayaan"
+    toby_api_key_env: str = "HERMES_API_SERVER_KEY"
+    toby_session_id: str = ""  # empty falls back to llm.session_id
+    enable_toby_tool: bool = True
+    phone_poll_s: float = 1.5
+    silence_hangup_s: float = 0.0  # 0 falls back to call.idle_hangup_s
+
+
+@dataclass
 class Config:
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VadConfig = field(default_factory=VadConfig)
@@ -103,6 +129,7 @@ class Config:
     tts: TtsConfig = field(default_factory=TtsConfig)
     call: CallConfig = field(default_factory=CallConfig)
     incoming: IncomingConfig = field(default_factory=IncomingConfig)
+    live: LiveConfig = field(default_factory=LiveConfig)
 
 
 _SECTIONS: dict[str, type] = {
@@ -113,6 +140,7 @@ _SECTIONS: dict[str, type] = {
     "tts": TtsConfig,
     "call": CallConfig,
     "incoming": IncomingConfig,
+    "live": LiveConfig,
 }
 
 T = TypeVar("T")
@@ -141,6 +169,85 @@ def _default_path() -> Path | None:
         if cand and Path(cand).exists():
             return Path(cand)
     return None
+
+
+def resolve_config_path(path: str | Path | None = None) -> Path:
+    """Return the config path to read/write (defaults to ~/.config/pickup/config.toml)."""
+    if path:
+        return Path(path)
+    found = _default_path()
+    if found is not None:
+        return found
+    return Path.home() / ".config" / "pickup" / "config.toml"
+
+
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, dict):
+        items = ", ".join(f"{k} = {_toml_value(v)}" for k, v in val.items())
+        return "{ " + items + " }" if items else "{}"
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(v) for v in val) + "]"
+    s = str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{s}"'
+
+
+def update_config_file(updates: dict[str, dict[str, Any]],
+                       path: str | Path | None = None) -> Path:
+    """Update specific keys in TOML sections while preserving comments and other keys."""
+    import re
+
+    p = resolve_config_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    lines = text.splitlines()
+
+    sec_re = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
+    key_re = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)(.*)$")
+
+    for section, kv in updates.items():
+        if not kv:
+            continue
+        remaining = dict(kv)
+        sec_start = None
+        sec_end = len(lines)
+        for i, line in enumerate(lines):
+            m = sec_re.match(line)
+            if m:
+                if sec_start is not None:
+                    sec_end = i
+                    break
+                if m.group(1) == section:
+                    sec_start = i
+        if sec_start is None:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append(f"[{section}]")
+            for k, v in remaining.items():
+                lines.append(f"{k} = {_toml_value(v)}")
+            continue
+
+        # Update existing keys in-place inside [section]
+        for i in range(sec_start + 1, sec_end):
+            m = key_re.match(lines[i])
+            if m and m.group(2) in remaining:
+                k = m.group(2)
+                lines[i] = f"{m.group(1)}{k} = {_toml_value(remaining.pop(k))}"
+
+        # Insert any remaining keys before trailing blank lines of the section
+        if remaining:
+            insert_at = sec_end
+            while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            new_lines = [f"{k} = {_toml_value(v)}" for k, v in remaining.items()]
+            lines[insert_at:insert_at] = new_lines
+
+    out = "\n".join(lines) + ("\n" if lines else "")
+    p.write_text(out, encoding="utf-8")
+    return p
 
 
 def load_env_file(path: Path | None = None) -> None:

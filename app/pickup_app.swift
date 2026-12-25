@@ -13,6 +13,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var proc: Process?
     var watcherProc: Process?
     var watchItem: NSMenuItem!
+    var voiceMenu: NSMenu!
+    var brainMenu: NSMenu!
+
+    struct VoiceEntry: Decodable {
+        let id: String
+        let label: String
+        let menu_label: String
+        let kind: String
+        let active: Bool
+        let available: Bool
+        let reason: String
+    }
+
+    struct VoicesPayload: Decodable {
+        let current: String
+        let voices: [VoiceEntry]
+    }
+
+    struct BrainEntry: Decodable {
+        let id: String
+        let label: String
+        let menu_label: String
+        let active: Bool
+        let available: Bool
+        let wired: Bool
+        let reason: String
+    }
+
+    struct BrainsPayload: Decodable {
+        let current: String
+        let brains: [BrainEntry]
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -41,6 +73,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watchItem.target = self
         m.addItem(watchItem)
 
+        m.addItem(.separator())
+
+        let voiceItem = NSMenuItem(title: "TTS voice", action: nil, keyEquivalent: "")
+        voiceMenu = NSMenu(title: "TTS voice")
+        voiceItem.submenu = voiceMenu
+        m.addItem(voiceItem)
+
+        let brainItem = NSMenuItem(title: "Brain", action: nil, keyEquivalent: "")
+        brainMenu = NSMenu(title: "Brain")
+        brainItem.submenu = brainMenu
+        m.addItem(brainItem)
+
+        m.addItem(.separator())
+
         let mic = NSMenuItem(title: "Request microphone access", action: #selector(requestMic), keyEquivalent: "m")
         mic.target = self
         m.addItem(mic)
@@ -55,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(quit)
 
         statusItem.menu = m
+        refreshModelMenus()
 
         // Ask once for microphone access (blackhole capture counts as mic input).
         AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -163,6 +210,153 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openLog() {
         NSWorkspace.shared.open(URL(fileURLWithPath: LOG_PATH))
+    }
+
+    private func runPickupSync(_ args: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: PICKUP_BIN)
+        p.arguments = args
+        p.currentDirectoryURL = URL(fileURLWithPath: PICKUP_DIR)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        do {
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "error: \(error)")
+        }
+    }
+
+    private func refreshModelMenus() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (vrc, vout) = self.runPickupSync(["voices", "--json"])
+            let (brc, bout) = self.runPickupSync(["brains", "--json"])
+            let decoder = JSONDecoder()
+            let voices = (vrc == 0) ? (try? decoder.decode(VoicesPayload.self, from: Data(vout.utf8))) : nil
+            let brains = (brc == 0) ? (try? decoder.decode(BrainsPayload.self, from: Data(bout.utf8))) : nil
+            DispatchQueue.main.async {
+                self.populateVoiceMenu(voices)
+                self.populateBrainMenu(brains)
+            }
+        }
+    }
+
+    private func populateVoiceMenu(_ payload: VoicesPayload?) {
+        voiceMenu.removeAllItems()
+        guard let payload = payload, !payload.voices.isEmpty else {
+            let fallback: [(String, String)] = [
+                ("edge", "Edge TTS"),
+                ("kokoro", "Kokoro-82M"),
+                ("kitten", "KittenTTS 2 Mini"),
+                ("chatterbox", "Chatterbox"),
+                ("f5", "F5-TTS Hindi"),
+                ("gemini_live_1", "Gemini Live 1 (needs key)"),
+                ("gemini_live_duplex_1", "Gemini Live Duplex 1 (needs key)"),
+            ]
+            for (id, title) in fallback {
+                let item = NSMenuItem(title: title, action: #selector(selectVoice(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                voiceMenu.addItem(item)
+            }
+            return
+        }
+        var addedLiveSep = false
+        for entry in payload.voices {
+            if entry.kind == "live" && !addedLiveSep {
+                voiceMenu.addItem(.separator())
+                addedLiveSep = true
+            }
+            let item = NSMenuItem(title: entry.menu_label, action: #selector(selectVoice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry.id
+            item.state = entry.active ? .on : .off
+            item.toolTip = entry.reason
+            voiceMenu.addItem(item)
+        }
+        voiceMenu.addItem(.separator())
+        let refresh = NSMenuItem(title: "Refresh availability", action: #selector(refreshMenusAction), keyEquivalent: "")
+        refresh.target = self
+        voiceMenu.addItem(refresh)
+    }
+
+    private func populateBrainMenu(_ payload: BrainsPayload?) {
+        brainMenu.removeAllItems()
+        guard let payload = payload, !payload.brains.isEmpty else {
+            let fallback: [(String, String)] = [
+                ("hermes", "Hermes (ayaan)"),
+                ("nvidia", "Nemotron 3.5 Lightning (NVIDIA NIM)"),
+                ("gemini_live_1", "Gemini Live 1 (needs key)"),
+                ("gemini_live_duplex_1", "Gemini Live Duplex 1 (needs key)"),
+            ]
+            for (id, title) in fallback {
+                let item = NSMenuItem(title: title, action: #selector(selectBrain(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                brainMenu.addItem(item)
+            }
+            return
+        }
+        var addedLiveSep = false
+        for entry in payload.brains {
+            if !entry.wired && !addedLiveSep {
+                brainMenu.addItem(.separator())
+                addedLiveSep = true
+            }
+            let item = NSMenuItem(title: entry.menu_label, action: #selector(selectBrain(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry.id
+            item.state = entry.active ? .on : .off
+            item.toolTip = entry.reason
+            brainMenu.addItem(item)
+        }
+        brainMenu.addItem(.separator())
+        let refresh = NSMenuItem(title: "Refresh availability", action: #selector(refreshMenusAction), keyEquivalent: "")
+        refresh.target = self
+        brainMenu.addItem(refresh)
+    }
+
+    @objc func refreshMenusAction() {
+        refreshModelMenus()
+    }
+
+    @objc func selectVoice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, out) = self.runPickupSync(["use", id])
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.appendLog("use \(id) [rc=\(rc)]: \(trimmed)")
+            DispatchQueue.main.async {
+                if rc == 0 {
+                    self.statusMenuItem.title = "TTS: \(sender.title)"
+                } else {
+                    self.statusMenuItem.title = "TTS switch failed"
+                    NSSound.beep()
+                }
+                self.refreshModelMenus()
+            }
+        }
+    }
+
+    @objc func selectBrain(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, out) = self.runPickupSync(["brain", id])
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.appendLog("brain \(id) [rc=\(rc)]: \(trimmed)")
+            DispatchQueue.main.async {
+                if rc == 0 {
+                    self.statusMenuItem.title = "Brain: \(sender.title)"
+                } else {
+                    self.statusMenuItem.title = "Brain switch failed"
+                    NSSound.beep()
+                }
+                self.refreshModelMenus()
+            }
+        }
     }
 
     private func appendLog(_ s: String) {

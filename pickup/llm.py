@@ -2,13 +2,107 @@
 conversation memory. Plus an EchoLlM stub for tests."""
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
 
 import requests
 
 
 class LlmError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class BrainSpec:
+    id: str
+    label: str
+    backend: str
+    base_url: str
+    model: str
+    api_key_env: str
+    session_id: str = ""
+    model_options: dict[str, Any] | None = None
+    extra_body: dict[str, Any] | None = None
+    wired: bool = True
+    notes: str = ""
+
+
+BRAIN_SPECS: dict[str, BrainSpec] = {
+    "hermes": BrainSpec(
+        id="hermes",
+        label="Hermes (ayaan)",
+        backend="openai_compat",
+        base_url="http://192.168.68.129:8642/v1",
+        model="ayaan",
+        api_key_env="HERMES_API_SERVER_KEY",
+        session_id="pickup-live-20261225",
+        model_options={"reasoning": {"enabled": False}},
+        wired=True,
+        notes="Local Hermes gateway (default).",
+    ),
+    "nvidia": BrainSpec(
+        id="nvidia",
+        label="Nemotron 3.5 Lightning (NVIDIA NIM)",
+        backend="nvidia",
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key_env="NVIDIA_API_KEY",
+        session_id="",
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        wired=True,
+        notes="Hosted NVIDIA NIM free-tier LLM brain.",
+    ),
+    "gemini_live_1": BrainSpec(
+        id="gemini_live_1",
+        label="Gemini Live 1",
+        backend="gemini_live_1",
+        base_url="",
+        model="gemini-live-1",
+        api_key_env="GEMINI_API_KEY",
+        wired=True,
+        notes="Google Gemini Live API (BidiGenerateContent S2S, models/gemini-live-1).",
+    ),
+    "gemini_live_duplex_1": BrainSpec(
+        id="gemini_live_duplex_1",
+        label="Gemini Live Duplex 1",
+        backend="gemini_live_duplex_1",
+        base_url="",
+        model="gemini-live-duplex-1",
+        api_key_env="GEMINI_API_KEY",
+        wired=True,
+        notes="Google Live Interactions API full-duplex S2S (gemini-live-duplex-1).",
+    ),
+}
+
+NVIDIA_DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+NVIDIA_DEFAULT_API_KEY_ENV = "NVIDIA_API_KEY"
+
+
+def active_brain_id(cfg_llm: Any) -> str:
+    """Identify which brain preset matches the current LlmConfig."""
+    backend = getattr(cfg_llm, "backend", "openai_compat")
+    if backend in BRAIN_SPECS:
+        return backend
+    base_url = (getattr(cfg_llm, "base_url", "") or "").lower()
+    if "integrate.api.nvidia.com" in base_url:
+        return "nvidia"
+    if backend == "openai_compat":
+        return "hermes"
+    return backend
+
+
+def brain_availability(spec: BrainSpec) -> tuple[bool, str]:
+    has_key = bool(os.environ.get(spec.api_key_env, "").strip())
+    if not spec.wired:
+        if not has_key:
+            return False, f"needs {spec.api_key_env} / not wired yet"
+        return False, "not wired yet"
+    if not has_key:
+        return False, f"needs {spec.api_key_env}"
+    return True, "ready"
 
 
 class Llm(ABC):
@@ -22,7 +116,8 @@ class Llm(ABC):
 class ChatLlm(Llm):
     def __init__(self, base_url: str, api_key: str, model: str, system: str = "",
                  temperature: float = 0.4, max_history: int = 16, timeout: float = 60.0,
-                 headers: dict[str, str] | None = None):
+                 headers: dict[str, str] | None = None, session_id: str = "",
+                 model_options: dict | None = None, extra_body: dict | None = None):
         if not api_key:
             raise LlmError("missing LLM API key (set the env var named by llm.api_key_env)")
         self.base_url = base_url.rstrip("/")
@@ -33,11 +128,16 @@ class ChatLlm(Llm):
         self.max_history = max_history
         self.timeout = timeout
         self.extra_headers = dict(headers or {})
+        self.session_id = (session_id or "").strip()
+        self.model_options = dict(model_options or {})
+        self.extra_body = dict(extra_body or {})
         self.messages: list[dict[str, str]] = []
 
     def _headers(self) -> dict[str, str]:
         h = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         h.update(self.extra_headers)
+        if self.session_id:
+            h["X-Hermes-Session-Id"] = self.session_id
         return h
 
     def _url(self) -> str:
@@ -53,7 +153,16 @@ class ChatLlm(Llm):
 
     def reply(self, text: str) -> str:
         user_msg = {"role": "user", "content": text}
-        payload = {"model": self.model, "messages": self._window(user_msg), "temperature": self.temperature}
+        if self.session_id:
+            # Hermes loads session history from state.db; send only ephemeral system + current turn.
+            messages = ([{"role": "system", "content": self.system}] if self.system else []) + [user_msg]
+        else:
+            messages = self._window(user_msg)
+        payload: dict = {"model": self.model, "messages": messages, "temperature": self.temperature}
+        if self.model_options:
+            payload["model_options"] = self.model_options
+        if self.extra_body:
+            payload.update(self.extra_body)
         try:
             r = requests.post(self._url(), headers=self._headers(),
                               json=payload, timeout=self.timeout)
@@ -68,8 +177,9 @@ class ChatLlm(Llm):
         if content is None:
             raise LlmError(f"empty llm response content: {r.text[:300]}")
         content = str(content).strip()
-        self.messages.append(user_msg)
-        self.messages.append({"role": "assistant", "content": content})
+        if not self.session_id:
+            self.messages.append(user_msg)
+            self.messages.append({"role": "assistant", "content": content})
         return content
 
     def reset(self) -> None:

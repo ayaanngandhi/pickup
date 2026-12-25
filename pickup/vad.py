@@ -28,9 +28,11 @@ class Listener:
         self.audio = audio
         self.cfg = cfg
         self.block = max(1, int(round(audio.in_rate * BLOCK_S)))
+        self.last_endpoint_s: float = 0.0
 
     def listen(self, timeout_s: float | None = None) -> np.ndarray | None:
         """Return one utterance (float32) or None if no speech started in ``timeout_s``."""
+        self.last_endpoint_s = 0.0
         cfg = self.cfg
         block_frames = self.block
         silence_blocks = max(1, int(round(cfg.silence_s / BLOCK_S)))
@@ -42,6 +44,7 @@ class Listener:
         silent_run = 0
         speech_samples = 0
         speaking = False
+        last_loud_t = 0.0
 
         while True:
             block = self.audio.read(block_frames)
@@ -55,6 +58,7 @@ class Listener:
                         lead = lead[-(cfg.speech_start_blocks + 3):]
                     if loud_run >= cfg.speech_start_blocks:
                         speaking = True
+                        last_loud_t = time.monotonic()
                         buf = list(lead)
                         speech_samples = loud_run * block_frames
                         silent_run = 0
@@ -68,16 +72,19 @@ class Listener:
             else:
                 buf.append(block)
                 if level >= cfg.energy:
+                    last_loud_t = time.monotonic()
                     silent_run = 0
                     speech_samples += block_frames
                 else:
                     silent_run += 1
                     if silent_run >= silence_blocks:
                         if speech_samples / self.audio.in_rate >= cfg.min_speech_s:
+                            self.last_endpoint_s = time.monotonic() - last_loud_t
                             return np.concatenate(buf).astype(np.float32)
                         # too short — probably a click; go back to waiting
                         speaking = False
                         buf, lead = [], []
                         loud_run = silent_run = speech_samples = 0
                 if speaking and len(buf) * block_frames / self.audio.in_rate >= cfg.max_utterance_s:
+                    self.last_endpoint_s = time.monotonic() - last_loud_t
                     return np.concatenate(buf).astype(np.float32)

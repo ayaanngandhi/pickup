@@ -16,10 +16,28 @@ import numpy as np
 
 from .audio import AudioIO, FileIO, SoundDeviceIO
 from .config import Config
-from .llm import ChatLlm, EchoLlm, Llm
+from .live import LIVE_BACKEND_MODELS, GeminiLiveSession
+from .llm import (
+    BRAIN_SPECS,
+    NVIDIA_DEFAULT_API_KEY_ENV,
+    NVIDIA_DEFAULT_BASE_URL,
+    NVIDIA_DEFAULT_MODEL,
+    ChatLlm,
+    EchoLlm,
+    Llm,
+    LlmError,
+)
 from .stt import GroqStt, ScriptedStt, Stt
 from .telephony import Dialer, MacDialer, MockDialer
-from .tts import EdgeTts, SilentTts, Tts
+from .tts import (
+    TTS_BACKENDS,
+    TTS_SPECS,
+    EdgeTts,
+    SilentTts,
+    Tts,
+    UnavailableLiveTts,
+    WorkerTts,
+)
 from .vad import Listener
 
 log = logging.getLogger("pickup")
@@ -63,35 +81,97 @@ def build_stt(cfg: Config, *, scripted: list[str] | None = None) -> Stt:
 
 def build_llm(cfg: Config) -> Llm:
     import os
-    if cfg.llm.backend == "echo":
+    backend = cfg.llm.backend
+    if backend == "echo":
         return EchoLlm()
-    if cfg.llm.backend == "openai_compat":
+    if backend == "openai_compat":
         return ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model,
                        cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
-                       headers=cfg.llm.headers)
-    raise ValueError(f"unknown llm backend: {cfg.llm.backend!r}")
+                       headers=cfg.llm.headers, session_id=cfg.llm.session_id,
+                       model_options=cfg.llm.model_options, extra_body=cfg.llm.extra_body)
+    if backend == "nvidia":
+        base_url = cfg.llm.base_url if "nvidia.com" in (cfg.llm.base_url or "") else NVIDIA_DEFAULT_BASE_URL
+        model = cfg.llm.model if (cfg.llm.model or "").startswith("nvidia/") else NVIDIA_DEFAULT_MODEL
+        api_key_env = cfg.llm.api_key_env or NVIDIA_DEFAULT_API_KEY_ENV
+        if api_key_env == "HERMES_API_SERVER_KEY" or api_key_env == "OPENCODE_GO_API_KEY":
+            api_key_env = NVIDIA_DEFAULT_API_KEY_ENV
+        extra_body = dict(cfg.llm.extra_body or {})
+        extra_body.setdefault("chat_template_kwargs", {"enable_thinking": False})
+        return ChatLlm(base_url, os.environ.get(api_key_env, ""), model,
+                       cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
+                       headers=cfg.llm.headers, session_id="",
+                       model_options={}, extra_body=extra_body)
+    if backend in ("gemini_live_1", "gemini_live_duplex_1"):
+        spec = BRAIN_SPECS[backend]
+        has_key = bool(os.environ.get(spec.api_key_env, "").strip())
+        if not has_key:
+            raise LlmError(f"{spec.label} unavailable: missing {spec.api_key_env}")
+        raise LlmError(f"{spec.label} is a live speech-to-speech call mode (runs via GeminiLiveSession)")
+    raise ValueError(f"unknown llm backend: {backend!r}")
+
+
+def live_backend_for(cfg: Config) -> str | None:
+    """Return the active Gemini Live backend id if selected in tts or llm config."""
+    if cfg.tts.backend in LIVE_BACKEND_MODELS:
+        return cfg.tts.backend
+    if cfg.llm.backend in LIVE_BACKEND_MODELS:
+        return cfg.llm.backend
+    return None
 
 
 def build_tts(cfg: Config) -> Tts:
-    if cfg.tts.backend == "silent":
+    backend = cfg.tts.backend
+    cls = TTS_BACKENDS.get(backend)
+    if cls is None:
+        raise ValueError(f"unknown tts backend: {backend!r}")
+    if cls is SilentTts:
         return SilentTts(cfg.audio.out_rate)
-    if cfg.tts.backend == "edge":
-        return EdgeTts(cfg.tts.voice, cfg.tts.rate, cfg.audio.out_rate)
-    raise ValueError(f"unknown tts backend: {cfg.tts.backend!r}")
+    if cls is EdgeTts:
+        return EdgeTts(cfg.tts.voice, cfg.tts.rate, cfg.audio.out_rate,
+                       voice_hi=cfg.tts.voice_hi)
+    if issubclass(cls, WorkerTts):
+        spec = TTS_SPECS.get(backend)
+        voice = cfg.tts.voice or (spec.default_voice if spec else "")
+        voice_hi = cfg.tts.voice_hi or (spec.default_voice_hi if spec else "")
+        return cls(
+            voice=voice,
+            voice_hi=voice_hi,
+            out_rate=cfg.audio.out_rate,
+            worker_python=getattr(cfg.tts, "worker_python", "~/tts-eval/venv/bin/python"),
+            ref_audio=getattr(cfg.tts, "ref_audio", ""),
+        )
+    if issubclass(cls, UnavailableLiveTts):
+        return cls(out_rate=cfg.audio.out_rate)
+    return cls()
 
 
 class CallSession:
     def __init__(self, cfg: Config, *, audio: AudioIO | None = None, stt: Stt | None = None,
                  llm: Llm | None = None, tts: Tts | None = None, dialer: Dialer | None = None,
-                 on_turn=None):
+                 on_turn=None, live_ws_factory=None, live_toby_fn=None, phone_state_fn=None):
         self.cfg = cfg
         self.audio = audio if audio is not None else build_audio(cfg)
-        self.stt = stt if stt is not None else build_stt(cfg)
-        self.llm = llm if llm is not None else build_llm(cfg)
-        self.tts = tts if tts is not None else build_tts(cfg)
         self.dialer = dialer if dialer is not None else MacDialer()
         self.on_turn = on_turn
-        self.listener = Listener(self.audio, cfg.vad)
+        self.live_ws_factory = live_ws_factory
+        self.live_toby_fn = live_toby_fn
+        self.phone_state_fn = phone_state_fn
+
+        explicit_pipeline = (stt is not None) or (llm is not None) or (tts is not None)
+        self.live_backend = None if explicit_pipeline else live_backend_for(cfg)
+
+        if self.live_backend:
+            self.stt = None
+            self.llm = None
+            self.tts = None
+            self.listener = None
+        else:
+            self.stt = stt if stt is not None else build_stt(cfg)
+            self.llm = llm if llm is not None else build_llm(cfg)
+            self.tts = tts if tts is not None else build_tts(cfg)
+            self.listener = Listener(self.audio, cfg.vad)
+        self._last_tts_s: float = 0.0
+        self._last_play_s: float = 0.0
 
     def say(self, text: str) -> None:
         """Speak a line and swallow our own BlackHole echo while it plays.
@@ -101,14 +181,19 @@ class CallSession:
         drain clears the tail. Then we go straight back to listening — we must not
         stay deaf after the last word, or the caller's reply is lost.
         """
+        self._last_tts_s = 0.0
+        self._last_play_s = 0.0
         text = (text or "").strip()
         if not text:
             return
+        t_tts = time.monotonic()
         try:
             samples = self.tts.synthesize(text)
         except Exception as exc:
+            self._last_tts_s = time.monotonic() - t_tts
             log.warning("tts failed: %s", exc)
             return
+        self._last_tts_s = time.monotonic() - t_tts
         if samples is None or not len(samples):
             return
         dur = len(samples) / float(self.audio.out_rate)
@@ -137,6 +222,7 @@ class CallSession:
             self.audio.drain(0.35)  # trailing echo of the last word
         except Exception:
             pass
+        self._last_play_s = time.monotonic() - t0
 
     def _wait_for_answer(self, poll_fn=None, poll_interval: float = 0.5) -> bool:
         """Poll Phone.app state until the mm:ss call timer appears, or until answer_timeout_s."""
@@ -182,6 +268,31 @@ class CallSession:
                         and isinstance(self.dialer, MacDialer):
                     self._wait_for_answer()
             self.audio.start()
+            if self.live_backend:
+                pstate_fn = self.phone_state_fn
+                if pstate_fn is None and number and sys.platform == "darwin" \
+                        and isinstance(self.dialer, MacDialer):
+                    from .incoming import phone_state
+                    pstate_fn = phone_state
+
+                def _on_live_turn(lt):
+                    t = Turn(caller=lt.caller, bot=lt.bot)
+                    if self.on_turn:
+                        self.on_turn(t)
+
+                live = GeminiLiveSession(
+                    self.cfg,
+                    self.live_backend,
+                    self.audio,
+                    on_turn=_on_live_turn if self.on_turn else None,
+                    phone_state_fn=pstate_fn,
+                    toby_fn=self.live_toby_fn,
+                    ws_factory=self.live_ws_factory,
+                )
+                lres = live.run(greeting=greeting)
+                result.turns = [Turn(caller=t.caller, bot=t.bot) for t in lres.turns]
+                result.end_reason = lres.end_reason
+                return result
             if greeting:
                 log.info("bot: %s", greeting)
                 self.say(greeting)
@@ -197,19 +308,24 @@ class CallSession:
                 if utterance is None:
                     result.end_reason = "idle" if time.monotonic() - started < self.cfg.call.max_seconds else "max_duration"
                     break
+                endpoint_s = self.listener.last_endpoint_s
+                t_stt = time.monotonic()
                 try:
                     text = self.stt.transcribe(utterance, self.audio.in_rate)
                 except Exception as exc:
                     log.warning("stt failed: %s", exc)
                     continue
+                stt_s = time.monotonic() - t_stt
                 if not text:
                     continue
                 log.info("caller: %s", text)
+                t_llm = time.monotonic()
                 try:
                     reply = self.llm.reply(text)
                 except Exception as exc:
                     log.warning("llm failed: %s", exc)
                     reply = "Sorry, could you say that again?"
+                llm_s = time.monotonic() - t_llm
                 log.info("bot: %s", reply)
                 turn = Turn(caller=text, bot=reply)
                 result.turns.append(turn)
@@ -219,6 +335,10 @@ class CallSession:
                     except Exception:
                         pass
                 self.say(reply)
+                tts_s = self._last_tts_s
+                total_s = endpoint_s + stt_s + llm_s + tts_s
+                log.info("timing: endpoint=%.2fs stt=%.2fs llm=%.2fs tts=%.2fs total=%.2fs play=%.2fs",
+                         endpoint_s, stt_s, llm_s, tts_s, total_s, self._last_play_s)
         finally:
             try:
                 if dialed:
@@ -227,6 +347,11 @@ class CallSession:
                 pass
             try:
                 self.audio.close()
+            except Exception:
+                pass
+            try:
+                if self.tts is not None:
+                    self.tts.close()
             except Exception:
                 pass
             result.duration_s = time.monotonic() - started
