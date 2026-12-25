@@ -1,67 +1,104 @@
 # pickup configuration — copy to ~/.config/pickup/config.toml
 # Every key can be overridden with PICKUP_<SECTION>_<KEY> env vars,
-# e.g. PICKUP_AUDIO_BACKEND=file  PICKUP_LLM_MODEL=deepseek-v4.1-flash
+# e.g. PICKUP_AUDIO_BACKEND=file  PICKUP_LLM_MODEL=llama3.2  PICKUP_LIVE_VOICE=Jori
+#
+# Secrets live in ~/.config/pickup/env (KEY=VALUE lines, chmod 600):
+#   GEMINI_API_KEYS=key1,key2,key3     # primary provider (Gemini Live); comma-separated pool
+#   GEMINI_API_KEY=key1                # single-key fallback
+#   GROQ_API_KEY=...                   # only needed for classic STT->LLM->TTS pipeline
+#   OPENAI_API_KEY=...                 # or any env var named by llm.api_key_env
 
 [audio]
 backend = "blackhole"              # blackhole | file | null
-input_device = "BlackHole 2ch"    # substring match on the CoreAudio device name
-output_device = "BlackHole 2ch"
-in_rate = 16000                    # caller audio going to STT
-out_rate = 24000                   # TTS audio going back into the call
+input_device = "CallBridgeSpk 2ch" # substring match on CoreAudio input device (caller audio)
+output_device = "CallBridgeMic 2ch"# substring match on CoreAudio output device (bot audio)
+in_rate = 16000                    # caller audio going to Live / STT
+out_rate = 24000                   # Live / TTS audio going back into the call
 block_ms = 30
+hw_rate = 48000                    # virtual device native rate (resampled in software)
+route_system_default = true        # macOS: route Phone.app audio during a call and restore after
 
 [vad]
-energy = 0.004                     # RMS threshold (float32, ~-48 dBFS)
+energy = 0.004                     # RMS threshold (float32, ~-48 dBFS) for classic pipeline
 speech_start_blocks = 3            # consecutive loud blocks needed to open an utterance
-silence_s = 0.8                    # trailing silence that closes an utterance
+silence_s = 0.6                    # trailing silence that closes an utterance
 min_speech_s = 0.25
 max_utterance_s = 30.0
 
 [stt]
-backend = "groq"                   # groq | scripted
+backend = "groq"                   # groq | scripted (used only in classic STT->LLM->TTS mode)
 api_key_env = "GROQ_API_KEY"
 model = "whisper-large-v3-turbo"
-language = "en"
+language = ""                      # empty = auto-detect language (supports multilingual/Hindi)
 prompt = ""                        # optional vocabulary hint for Whisper
 
 [llm]
-backend = "openai_compat"          # openai_compat | echo
-base_url = "https://opencode.ai/zen/go/v1"
-model = "deepseek-v4.1-flash"
-api_key_env = "OPENCODE_GO_API_KEY"
-system = "You are Toby, an AI assistant on a live phone call on behalf of Ayaan. Keep replies to one or two short, natural spoken sentences. If you did not catch something, ask briefly. Never mention that you are reading text."
+# Primary mode: Gemini Live speech-to-speech ("gemini_live_1" or "gemini_live_duplex_1").
+# Classic pipeline mode: set backend = "openai_compat" and point base_url/model/api_key_env
+# at any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, NVIDIA NIM, LiteLLM, Hermes).
+backend = "gemini_live_1"          # gemini_live_1 | gemini_live_duplex_1 | openai_compat | nvidia | echo
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"     # set "" for keyless local endpoints like Ollama
+session_id = ""                    # optional X-Hermes-Session-Id for stateful gateways
+system = "You are an AI assistant on a live phone call. Keep replies to one or two short, natural spoken sentences. If you did not catch something, ask briefly. Never mention that you are reading text."
 temperature = 0.4
 max_history = 16
+model_options = {}
+extra_body = {}
 
-# opencode-go (the default gateway) needs a session id header and a browser-ish UA
 [llm.headers]
-"x-opencode-session" = "ses_pickup00000000000000000000000000"
-"User-Agent" = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+# Optional extra HTTP headers sent with every OpenAI-compatible LLM request.
 
 [tts]
-backend = "edge"                   # edge | silent
-voice = "en-IN-PrabhatNeural"      # English male voice
-voice_hi = "hi-IN-MadhurNeural"    # Hindi male voice (used when reply contains Devanagari)
+# Primary mode: set to "gemini_live_1" or "gemini_live_duplex_1" to use Gemini Live S2S.
+# Classic pipeline mode: "edge" (cloud), or local workers "kokoro" | "kitten" | "chatterbox" | "f5".
+backend = "gemini_live_1"
+voice = "en-IN-PrabhatNeural"      # Edge TTS English voice (classic mode)
+voice_hi = "hi-IN-MadhurNeural"    # Edge TTS Hindi voice (auto-used for Devanagari text)
 rate = "+0%"
+worker_python = ""                 # optional path to isolated venv python for local TTS workers
+ref_audio = ""                     # optional reference WAV for zero-shot voices (chatterbox/f5)
 
 [live]
-voice = "Charon"                   # male voice for gemini-live-1 (BidiGenerateContent)
-duplex_voice = "Puck"              # male voice for gemini-live-duplex-1 (Interactions Live)
+api_key_env = "GEMINI_API_KEY"     # pool also reads GEMINI_API_KEYS automatically
+key_state_file = ""                # empty = ~/.config/pickup/key_state.json
+voice = "Jori"                     # voice for gemini_live_1 (BidiGenerateContent)
+duplex_voice = "Jori"              # voice for gemini_live_duplex_1 (Interactions Live)
+language = "en-US"
+thinking_level = ""
+system = ""                        # optional custom system instruction; empty uses default phone persona
+toby_url = ""                      # optional OpenAI-compatible URL for ask_toby tool (falls back to incoming.hermes_url)
+toby_model = ""                    # optional model for ask_toby tool (falls back to incoming.hermes_model)
+toby_api_key_env = "HERMES_API_SERVER_KEY"
+toby_session_id = ""
+default_session_id = "pickup-live"
+enable_toby_tool = true
+phone_poll_s = 1.0
+silence_hangup_s = 0.0             # 0 falls back to call.idle_hangup_s
 
 [calllog]
-dir = ""                           # empty = auto (NAS share pickup-calls/, fallback to ~/Library/Logs/pickup/calls)
+enabled = true
+dir = ""                           # empty = auto (mounted NAS share if configured, else local_dir)
+nas_url = ""                       # optional SMB share URL, e.g. "//guest@nas.local/Files"
+nas_mount_point = "~/Library/Caches/pickup-nas"
+subdir = "pickup-calls"
+local_dir = "~/Library/Logs/pickup/calls"
 
 [call]
-greeting = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."
+greeting = "Hello, this is an AI assistant calling."
 max_seconds = 240
 idle_hangup_s = 15
 listen_timeout_s = 20
-answer_timeout_s = 45
+answer_timeout_s = 45              # seconds to wait for pickup before aborting without starting Live/logging
+task = ""                          # inline task briefing (or pass --task)
+task_file = ""                     # path to task briefing file (or pass --task-file)
+session = ""                       # initiating agent session id (or pass --session)
 
 [incoming]
 poll_s = 1.0
 notify = true
-hermes_url = "http://192.168.68.129:8642/v1/chat/completions"
-hermes_model = "ayaan"
+hermes_url = "http://127.0.0.1:8642/v1/chat/completions"
+hermes_model = "default"
 api_key_env = "HERMES_API_SERVER_KEY"
-prompt = "[pickup] Incoming call ringing on the Mac (caller: {caller}). Tell Ayaan."
+prompt = "[pickup] Incoming call ringing on the Mac (caller: {caller})."

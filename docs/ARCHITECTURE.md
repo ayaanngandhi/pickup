@@ -1,69 +1,162 @@
 # Architecture
 
-## The idea
+`pickup` bridges a real cellular phone call on macOS (via iPhone Continuity +
+Phone.app) to either **Gemini Live speech-to-speech** (primary mode) or a classic
+**STT → OpenAI-compatible LLM → TTS** pipeline.
 
-A phone call is three loops stacked on top of each other:
+---
 
-1. **The line** — a cellular call. We use the iPhone's SIM via Apple's Continuity
-   ("Calls on Other Devices"): FaceTime on the MacBook places and ends calls on the
-   iPhone's line.
-2. **The audio bridge** — the MacBook is the call's microphone and speaker. A
-   virtual audio device (BlackHole 2ch) makes the bot a normal "microphone" for
-   FaceTime and a normal "speaker" (the caller's voice) for the bot.
-3. **The brain** — STT → LLM → TTS, one turn at a time, half duplex.
+## High-level data flow
 
 ```
-  caller (real phone)
-        │  cellular
-        ▼
-   iPhone 11  ── Continuity ──► FaceTime.app (MacBook)
-                                    │ in:  mic = BlackHole 2ch
-                                    │ out: default output → Multi-Output (BlackHole + speakers)
+  Caller (cellular)
+         │
+         ▼
+    iPhone SIM ── Continuity ──► Phone.app (macOS)
+                                    │ out: caller voice -> CallBridgeSpk 2ch
+                                    │ in:  bot voice    <- CallBridgeMic 2ch
                                     ▼
-                          ┌───────────────────┐
-                          │  BlackHole 2ch    │  ← one virtual device, both directions
-                          └───────────────────┘
-                            ▲ (bot writes TTS)        │ (bot reads caller)
-                            │                         ▼
-                       pickup: TTS ◄── LLM ◄── STT ◄── VAD (Listener)
+                            ┌───────────────┐
+                            │  CallSession  │  (pickup/session.py)
+                            └───────┬───────┘
+                                    │  1. dial() via MacDialer
+                                    │  2. _wait_for_answer() — blocks until pickup!
+                                    │  3. start CallLogger + AudioIO ONLY after pickup
+                    ┌───────────────┴───────────────┐
+                    ▼ (primary)                     ▼ (classic pipeline)
+          ┌───────────────────┐           ┌───────────────────────────────┐
+          │ GeminiLiveSession │           │ VAD -> STT -> ChatLlm -> TTS  │
+          │  (bidi / duplex)  │           │  (any OpenAI-compat endpoint) │
+          │  KeyRing rotation │           └───────────────────────────────┘
+          │  Tools: ask_toby, │
+          │         end_call  │
+          └───────────────────┘
+                    │
+                    ▼ (hangup -> finally)
+         hangup() -> close AudioIO -> CallLogger.finish() -> call.wav + meta.json
 ```
 
-## Modules (v0.1)
+---
 
-| module | role |
+## Call lifecycle (pickup-only activation & recording window)
+
+1. **Dial (`MacDialer.dial`)** — opens `tel://<number>` and confirms the macOS
+   call popover via Hammerspoon AX (`scripts/macos/phone_confirm.lua`).
+2. **Wait for pickup (`CallSession._wait_for_answer`)** — polls Phone.app's
+   accessibility state until `state == "active"` with a live `mm:ss` call timer
+   (bounded by `call.answer_timeout_s`).
+   - **If never answered**: `CallSession` hangs up, logs a single info line, sets
+     `end_reason = "no_answer"`, and returns **without** opening a Gemini Live
+     session, starting audio capture, or creating a call-log folder.
+3. **Post-pickup activation** — immediately after pickup:
+   - `CallLogger.start()` sets `t0` (recording start = pickup).
+   - `AudioIO.start()` opens the virtual audio streams so zero pre-pickup audio
+     can enter `call.wav`.
+   - `GeminiLiveSession` connects over WebSocket and tells the model the call has
+     just been picked up so it greets the caller first (following any `CALL BRIEFING`).
+4. **Hangup & teardown (`finally`)**:
+   - **Caller-side hangup**: `watchdog_loop` polls `phone_state_fn` and exits
+     immediately when Phone.app leaves `active`, clearing playback and logging
+     `[caller ended the call]`.
+   - **Agent-side hangup (`end_call` tool)**: the model says a short goodbye and
+     calls `end_call(reason)`. `GeminiLiveSession` waits for the goodbye audio
+     stream to finish + playback queue to drain (bounded by `END_CALL_MAX_WAIT_S`),
+     then exits cleanly.
+   - `CallSession.finally` hangs up Phone.app, closes `AudioIO`, calls
+     `CallLogger.finish()` (recording end = hangup), and restores macOS default
+     audio devices.
+
+---
+
+## Modes
+
+### 1. Gemini Live S2S (primary)
+Selected when `tts.backend` or `llm.backend` is `gemini_live_1` or
+`gemini_live_duplex_1` (see [`docs/PROVIDERS.md`](PROVIDERS.md)):
+- **`gemini_live_1`** (`models/gemini-live-1`, `BidiGenerateContent` WebSocket):
+  16 kHz PCM16 input, 24 kHz PCM16 output, input/output transcriptions, barge-in
+  interruption handling, and function calling (`ask_toby`, `end_call`).
+- **`gemini_live_duplex_1`** (`gemini-live-duplex-1`, Live Interactions WebSocket):
+  true full-duplex continuous streaming with async function calling.
+- Default voice for both protocols is **`Jori`** (`live.voice` / `live.duplex_voice`).
+
+### 2. Classic pipeline (STT → LLM → TTS)
+Half-duplex turn-taking loop:
+- **VAD (`pickup/vad.py`)**: energy-gated utterance endpointing.
+- **STT (`pickup/stt.py`)**: `GroqStt` (`whisper-large-v3-turbo`) or `ScriptedStt`.
+- **LLM (`pickup/llm.py`)**: `ChatLlm` — talks to any OpenAI-compatible
+  `/v1/chat/completions` server (Ollama, vLLM, OpenRouter, NVIDIA NIM, Hermes, etc.).
+- **TTS (`pickup/tts.py`)**: `EdgeTts` (cloud, auto-switches to Hindi voice on
+  Devanagari) or isolated local worker engines (`kokoro`, `kitten`, `chatterbox`,
+  `f5` via `pickup/tts_worker.py`).
+
+---
+
+## Task briefings & tools
+
+- **Task briefs**: pass `--task "..."` or `--task-file path.md` (or set
+  `call.task` / `call.task_file`). Injected as a `CALL BRIEFING` block into the
+  system instruction so the model greets naturally and pursues the call goal.
+- **`ask_toby(question)`**: runs in a background thread (`asyncio.to_thread`) so
+  audio streaming never stalls. Queries the configured OpenAI-compatible assistant
+  endpoint (`live.toby_url` / `incoming.hermes_url`) with optional
+  `X-Hermes-Session-Id` (`--session` / `call.session` / `live.toby_session_id`).
+- **`end_call(reason)`**: lets the voice model end the call once done, draining
+  final goodbye audio before hanging up.
+
+---
+
+## API key ring (`pickup/keys.py`)
+
+- Generic provider registry (`PROVIDER_KEY_SPECS`: `gemini`, `groq`, `nvidia`,
+  `openai`), each reading a list env var (e.g. `GEMINI_API_KEYS`) plus a
+  single-key fallback (`GEMINI_API_KEY`).
+- Persists per-key exhaustion state (keyed by SHA-256 fingerprint — never raw keys)
+  in `~/.config/pickup/key_state.json` (configurable via `live.key_state_file` or
+  `PICKUP_KEY_STATE_FILE`).
+- On HTTP 429 / `RESOURCE_EXHAUSTED` / `rate_limit_exceeded` / quota errors,
+  `GeminiLiveSession` marks the key exhausted and rotates to the next healthy key
+  (once per key). If all keys are exhausted, fails clearly with the earliest
+  reopen time.
+
+---
+
+## Per-call logging (`pickup/calllog.py`)
+
+Each answered call writes one folder `<YYYY-MM-DD_HHMMSS>_<digits>/`:
+- `call.wav` — single 24 kHz mono PCM16 file mixing caller and bot audio on their
+  true wall-clock timeline (preserving pauses, gaps, and overlaps, clipped safely).
+- `transcript.txt` — timestamp-ordered `caller:`, `bot:`, `ask_toby:`, and hangup
+  event lines.
+- `meta.json` — start/end timestamps, number, mode, backend, model, voice, task,
+  session id, turns, `end_reason`, `ended_by`, durations, and storage backend.
+- `call.log` — captured Python log lines for the call.
+
+Storage resolution (`resolve_calllog_base`):
+1. Explicit `calllog.dir` if configured and writable.
+2. On macOS: already-mounted SMB/NAS share or `mount_smbfs` of `calllog.nas_url`
+   (if configured) under `calllog.subdir`.
+3. Automatic fallback to `calllog.local_dir` (`~/Library/Logs/pickup/calls`),
+   syncable later with `pickup sync-calls`.
+
+---
+
+## Modules
+
+| Module | Role |
 |---|---|
-| `config.py` | dataclasses; `config.toml` overlaid with `PICKUP_<SECTION>_<KEY>` env vars; secrets from env (`~/.config/pickup/env`) |
-| `audio.py` | `AudioIO` ABC → `SoundDeviceIO` (PortAudio, real devices) and `FileIO` (scripted caller, for tests). WAV helpers. |
-| `vad.py` | `Listener`: 20 ms blocks, RMS energy gate, opens on 3 loud blocks, closes after `silence_s` quiet; drops < `min_speech_s`; caps at `max_utterance_s`. |
-| `stt.py` | `GroqStt` — multipart WAV upload to Groq `whisper-large-v3-turbo`; `ScriptedStt` for tests. |
-| `llm.py` | `ChatLlm` — OpenAI-compatible `/chat/completions`, system prompt + rolling history; `EchoLlm` for tests. |
-| `tts.py` | `EdgeTts` — edge-tts streamed MP3, decoded with macOS `afconvert` (PyAV fallback). `SilentTts` for tests. |
-| `telephony.py` | `MacDialer` — `open tel://<number>`, clicks the macOS confirm banner via System Events, hang-up via FaceTime UI; `MockDialer` for tests. |
-| `session.py` | `CallSession.run()` — dial → greeting → loop { listen → stt → llm → say } → hang up; returns `CallResult`. |
-| `doctor.py` | Environment checks. |
-| `cli.py` | `pickup doctor | devices | say | call`. |
-
-## Design decisions
-
-- **Dependency injection everywhere.** `CallSession` receives audio/stt/llm/tts/dialer.
-  Unit tests run the real loop against `FileIO` + `ScriptedStt` + `EchoLlm` +
-  `SilentTts` + `MockDialer` — no device, no network, no keys.
-- **Synchronous, blocking.** v1 is a straight-line loop; nothing is threaded.
-  Reads block in PortAudio, `write()` blocks until playback is queued.
-- **16 kHz in, 24 kHz out.** Matches the phone band and edge-tts' native 24 kHz.
-- **TTS decode via `afconvert`.** macOS ships it — no ffmpeg, no PyAV needed for the
-  happy path.
-- **Dial is `tel://` only.** `facetime://` / `facetime-audio://` are FaceTime-over-data
-  and fail for normal phone numbers. `tel://` requires the Confirm banner click
-  (macOS always shows it); that needs Accessibility for `/usr/bin/osascript`.
-  `--manual` skips the automation for a first test.
-- **Half duplex in v1.** We don't listen while speaking and don't barge in.
-  Gather: those are on the roadmap (ROADMAP.md).
-- **Numbers are never dialled without an explicit `pickup call <number>`** — no
-  auto-dialling from any other code path.
-
-## What is not built yet (v0.2 →)
-
-See `ROADMAP.md`: barge-in / full duplex listening, streaming STT, Gemini 4 Live
-option, incoming call answering, tool calls (actually booking), DTMF via keypad
-digits instead of tones, per-call logging to disk, a wake/scheduling layer.
+| `pickup/config.py` | Dataclass config, TOML loader/updater, `PICKUP_*` overrides, `~/.config/pickup/env` loader |
+| `pickup/keys.py` | Provider key-ring, quota-error detection, reset-time parser, persistent `key_state.json`, `pickup keys` |
+| `pickup/live.py` | `GeminiLiveSession` (Bidi + Interactions Duplex WebSockets), `ask_toby`, `end_call`, key rotation |
+| `pickup/session.py` | `CallSession` orchestrator, pickup-only wait/start, recording window, audio routing |
+| `pickup/audio.py` | `AudioIO` ABC, `SoundDeviceIO`, `FileIO`, resampling & WAV helpers |
+| `pickup/vad.py` | Energy-gated utterance endpointing for classic pipeline |
+| `pickup/stt.py` | `GroqStt`, `ScriptedStt` |
+| `pickup/llm.py` | `ChatLlm` (any OpenAI-compatible endpoint), `EchoLlm`, `BRAIN_SPECS` |
+| `pickup/tts.py` | `EdgeTts`, `WorkerTts` (`kokoro`, `kitten`, `chatterbox`, `f5`), `TTS_SPECS` |
+| `pickup/calllog.py` | `CallLogger`, single mixed `call.wav` renderer, NAS/local storage & `sync-calls` |
+| `pickup/telephony.py` | `MacDialer` (Phone.app via Hammerspoon AX), `MockDialer` |
+| `pickup/incoming.py` | `phone_state()` + `pickup watch` incoming-call notifier |
+| `pickup/doctor.py` | Environment, device, permission, and key-pool diagnostics |
+| `pickup/cli.py` | CLI entry point (`pickup <subcommand>`) |
+| `app/pickup_app.swift` | macOS menu-bar app (`Pickup.app`) with Voice, Brain, and Keys submenus |

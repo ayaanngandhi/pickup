@@ -3,11 +3,29 @@
 import Cocoa
 import AVFoundation
 
-let PICKUP_BIN = "/Users/ayaanngandhi/projects/pickup/.venv/bin/pickup"
-let PICKUP_DIR = "/Users/ayaanngandhi/projects/pickup"
+let PICKUP_DIR: String = {
+    if let env = ProcessInfo.processInfo.environment["PICKUP_DIR"], !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    if let plist = Bundle.main.infoDictionary?["PickupDir"] as? String, !plist.isEmpty {
+        return (plist as NSString).expandingTildeInPath
+    }
+    return ("~/projects/pickup" as NSString).expandingTildeInPath
+}()
+
+let PICKUP_BIN: String = {
+    if let env = ProcessInfo.processInfo.environment["PICKUP_BIN"], !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    if let plist = Bundle.main.infoDictionary?["PickupBin"] as? String, !plist.isEmpty {
+        return (plist as NSString).expandingTildeInPath
+    }
+    return (PICKUP_DIR as NSString).appendingPathComponent(".venv/bin/pickup")
+}()
+
 let LOG_PATH = ("~/Library/Logs/Pickup.log" as NSString).expandingTildeInPath
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var statusMenuItem: NSMenuItem!
     var proc: Process?
@@ -15,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var watchItem: NSMenuItem!
     var voiceMenu: NSMenu!
     var brainMenu: NSMenu!
+    var keysMenu: NSMenu!
+    private var lastRefreshAt: Date = .distantPast
 
     struct VoiceEntry: Decodable {
         let id: String
@@ -44,6 +64,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     struct BrainsPayload: Decodable {
         let current: String
         let brains: [BrainEntry]
+    }
+
+    struct KeyEntry: Decodable {
+        let masked: String
+        let status: String
+        let active: Bool
+        let reopens_in: String
+        let reason: String
+    }
+
+    struct ProviderKeys: Decodable {
+        let id: String
+        let label: String
+        let total: Int
+        let healthy: Int
+        let exhausted: Int
+        let keys: [KeyEntry]
+    }
+
+    struct KeysPayload: Decodable {
+        let providers: [ProviderKeys]
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -85,6 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         brainItem.submenu = brainMenu
         m.addItem(brainItem)
 
+        let keysItem = NSMenuItem(title: "Keys", action: nil, keyEquivalent: "")
+        keysMenu = NSMenu(title: "Keys")
+        keysMenu.autoenablesItems = false
+        keysItem.submenu = keysMenu
+        m.addItem(keysItem)
+
         m.addItem(.separator())
 
         let mic = NSMenuItem(title: "Request microphone access", action: #selector(requestMic), keyEquivalent: "m")
@@ -100,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quit.target = NSApp
         m.addItem(quit)
 
+        m.delegate = self
         statusItem.menu = m
         refreshModelMenus()
 
@@ -233,16 +281,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if Date().timeIntervalSince(lastRefreshAt) >= 3.0 {
+            refreshModelMenus()
+        }
+    }
+
     private func refreshModelMenus() {
+        lastRefreshAt = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             let (vrc, vout) = self.runPickupSync(["voices", "--json"])
             let (brc, bout) = self.runPickupSync(["brains", "--json"])
+            let (krc, kout) = self.runPickupSync(["keys", "--json"])
             let decoder = JSONDecoder()
             let voices = (vrc == 0) ? (try? decoder.decode(VoicesPayload.self, from: Data(vout.utf8))) : nil
             let brains = (brc == 0) ? (try? decoder.decode(BrainsPayload.self, from: Data(bout.utf8))) : nil
+            let keys = (krc == 0) ? (try? decoder.decode(KeysPayload.self, from: Data(kout.utf8))) : nil
             DispatchQueue.main.async {
                 self.populateVoiceMenu(voices)
                 self.populateBrainMenu(brains)
+                self.populateKeysMenu(keys)
             }
         }
     }
@@ -320,6 +378,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let refresh = NSMenuItem(title: "Refresh availability", action: #selector(refreshMenusAction), keyEquivalent: "")
         refresh.target = self
         brainMenu.addItem(refresh)
+    }
+
+    private func populateKeysMenu(_ payload: KeysPayload?) {
+        keysMenu.removeAllItems()
+        guard let payload = payload, !payload.providers.isEmpty else {
+            let empty = NSMenuItem(title: "No API keys configured", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            keysMenu.addItem(empty)
+            keysMenu.addItem(.separator())
+            let refresh = NSMenuItem(title: "Refresh availability", action: #selector(refreshMenusAction), keyEquivalent: "")
+            refresh.target = self
+            refresh.isEnabled = true
+            keysMenu.addItem(refresh)
+            return
+        }
+
+        for (idx, prov) in payload.providers.enumerated() {
+            if idx > 0 {
+                keysMenu.addItem(.separator())
+            }
+            let headerTitle = "\(prov.label) (\(prov.healthy)/\(prov.total) ok)"
+            let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            keysMenu.addItem(header)
+
+            if prov.keys.isEmpty {
+                let none = NSMenuItem(title: "  No keys configured", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                keysMenu.addItem(none)
+            } else {
+                for entry in prov.keys {
+                    let title: String
+                    if entry.status == "exhausted" {
+                        let reopen = entry.reopens_in.isEmpty ? "later" : entry.reopens_in
+                        title = "  \(entry.masked) — exhausted · reopens in \(reopen)"
+                    } else {
+                        title = "  \(entry.masked) — ok"
+                    }
+                    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                    item.state = entry.active ? .on : .off
+                    if !entry.reason.isEmpty {
+                        item.toolTip = entry.reason
+                    }
+                    keysMenu.addItem(item)
+                }
+            }
+        }
+
+        keysMenu.addItem(.separator())
+        let refresh = NSMenuItem(title: "Refresh availability", action: #selector(refreshMenusAction), keyEquivalent: "")
+        refresh.target = self
+        refresh.isEnabled = true
+        keysMenu.addItem(refresh)
     }
 
     @objc func refreshMenusAction() {

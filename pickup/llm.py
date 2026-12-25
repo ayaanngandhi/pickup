@@ -30,17 +30,37 @@ class BrainSpec:
 
 
 BRAIN_SPECS: dict[str, BrainSpec] = {
+    "gemini_live_1": BrainSpec(
+        id="gemini_live_1",
+        label="Gemini Live 1",
+        backend="gemini_live_1",
+        base_url="",
+        model="gemini-live-1",
+        api_key_env="GEMINI_API_KEY",
+        wired=True,
+        notes="Primary provider: Google Gemini Live API (BidiGenerateContent S2S, models/gemini-live-1).",
+    ),
+    "gemini_live_duplex_1": BrainSpec(
+        id="gemini_live_duplex_1",
+        label="Gemini Live Duplex 1",
+        backend="gemini_live_duplex_1",
+        base_url="",
+        model="gemini-live-duplex-1",
+        api_key_env="GEMINI_API_KEY",
+        wired=True,
+        notes="Primary provider: Google Live Interactions API full-duplex S2S (gemini-live-duplex-1).",
+    ),
     "hermes": BrainSpec(
         id="hermes",
-        label="Hermes (ayaan)",
+        label="OpenAI-Compatible / Hermes",
         backend="openai_compat",
-        base_url="http://192.168.68.129:8642/v1",
-        model="ayaan",
+        base_url="http://127.0.0.1:8642/v1",
+        model="default",
         api_key_env="HERMES_API_SERVER_KEY",
-        session_id="pickup-live-20261225",
+        session_id="",
         model_options={"reasoning": {"enabled": False}},
         wired=True,
-        notes="Local Hermes gateway (default).",
+        notes="Example OpenAI-compatible gateway preset (configure base_url/model in config.toml).",
     ),
     "nvidia": BrainSpec(
         id="nvidia",
@@ -52,27 +72,7 @@ BRAIN_SPECS: dict[str, BrainSpec] = {
         session_id="",
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         wired=True,
-        notes="Hosted NVIDIA NIM free-tier LLM brain.",
-    ),
-    "gemini_live_1": BrainSpec(
-        id="gemini_live_1",
-        label="Gemini Live 1",
-        backend="gemini_live_1",
-        base_url="",
-        model="gemini-live-1",
-        api_key_env="GEMINI_API_KEY",
-        wired=True,
-        notes="Google Gemini Live API (BidiGenerateContent S2S, models/gemini-live-1).",
-    ),
-    "gemini_live_duplex_1": BrainSpec(
-        id="gemini_live_duplex_1",
-        label="Gemini Live Duplex 1",
-        backend="gemini_live_duplex_1",
-        base_url="",
-        model="gemini-live-duplex-1",
-        api_key_env="GEMINI_API_KEY",
-        wired=True,
-        notes="Google Live Interactions API full-duplex S2S (gemini-live-duplex-1).",
+        notes="Example hosted OpenAI-compatible endpoint (NVIDIA NIM).",
     ),
 }
 
@@ -95,6 +95,12 @@ def active_brain_id(cfg_llm: Any) -> str:
 
 
 def brain_availability(spec: BrainSpec) -> tuple[bool, str]:
+    if spec.api_key_env == "GEMINI_API_KEY":
+        from .keys import KeyRing
+        avail, reason = KeyRing().availability("gemini")
+        if not spec.wired:
+            return False, (f"{reason} / not wired yet" if not avail else "not wired yet")
+        return avail, reason
     has_key = bool(os.environ.get(spec.api_key_env, "").strip())
     if not spec.wired:
         if not has_key:
@@ -117,8 +123,9 @@ class ChatLlm(Llm):
     def __init__(self, base_url: str, api_key: str, model: str, system: str = "",
                  temperature: float = 0.4, max_history: int = 16, timeout: float = 60.0,
                  headers: dict[str, str] | None = None, session_id: str = "",
-                 model_options: dict | None = None, extra_body: dict | None = None):
-        if not api_key:
+                 model_options: dict | None = None, extra_body: dict | None = None,
+                 allow_empty_key: bool = False):
+        if not api_key and not allow_empty_key:
             raise LlmError("missing LLM API key (set the env var named by llm.api_key_env)")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -134,7 +141,9 @@ class ChatLlm(Llm):
         self.messages: list[dict[str, str]] = []
 
     def _headers(self) -> dict[str, str]:
-        h = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        h = {"Content-Type": "application/json"}
+        if self.api_key:
+            h["Authorization"] = f"Bearer {self.api_key}"
         h.update(self.extra_headers)
         if self.session_id:
             h["X-Hermes-Session-Id"] = self.session_id

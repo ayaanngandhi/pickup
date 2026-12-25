@@ -53,19 +53,19 @@ class SttConfig:
 @dataclass
 class LlmConfig:
     backend: str = "openai_compat"  # openai_compat | nvidia | echo | gemini_live_1 | gemini_live_duplex_1
-    base_url: str = "https://opencode.ai/zen/go/v1"
-    model: str = "deepseek-v4.1-flash"
-    api_key_env: str = "OPENCODE_GO_API_KEY"
+    base_url: str = "http://127.0.0.1:11434/v1"
+    model: str = "llama3.2"
+    api_key_env: str = "OPENAI_API_KEY"
     system: str = (
-        "You are Toby, an AI assistant on a live phone call on behalf of Ayaan. "
+        "You are an AI assistant on a live phone call. "
         "Keep replies to one or two short, natural spoken sentences. If you did not "
         "catch something, ask briefly. Never mention that you are reading text."
     )
     temperature: float = 0.4
     max_history: int = 16
-    # Extra request headers (some gateways want a session id or browser User-Agent).
+    # Extra request headers (some gateways want a session id or custom User-Agent).
     headers: dict[str, str] = field(default_factory=dict)
-    # Hermes API session continuation (sends X-Hermes-Session-Id; omits local history).
+    # Optional session continuation header (sends X-Hermes-Session-Id; omits local history).
     session_id: str = ""
     # Optional extra model_options dict passed in the JSON request body.
     model_options: dict[str, Any] = field(default_factory=dict)
@@ -79,45 +79,47 @@ class TtsConfig:
     voice: str = "en-IN-PrabhatNeural"
     voice_hi: str = "hi-IN-MadhurNeural"  # used automatically when the reply contains Devanagari
     rate: str = "+0%"
-    worker_python: str = "~/tts-eval/venv/bin/python"
+    worker_python: str = ""  # optional isolated venv python for local TTS backends (kokoro/kitten/chatterbox/f5)
     ref_audio: str = ""  # optional reference wav for zero-shot engines (chatterbox, f5)
 
 
 @dataclass
 class CallConfig:
-    greeting: str = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."
+    greeting: str = "Hello, this is an AI assistant calling."
     max_seconds: float = 240.0
     idle_hangup_s: float = 15.0
     listen_timeout_s: float = 20.0
     answer_timeout_s: float = 45.0
     task: str = ""  # inline task briefing (PICKUP_CALL_TASK)
     task_file: str = ""  # path to task briefing markdown/text file (PICKUP_CALL_TASK_FILE)
-    session: str = ""  # initiating Hermes session id (PICKUP_CALL_SESSION)
+    session: str = ""  # initiating agent session id (PICKUP_CALL_SESSION)
 
 
 @dataclass
 class IncomingConfig:
     poll_s: float = 1.0
     notify: bool = True
-    hermes_url: str = "http://192.168.68.129:8642/v1/chat/completions"
-    hermes_model: str = "ayaan"
+    hermes_url: str = "http://127.0.0.1:8642/v1/chat/completions"
+    hermes_model: str = "default"
     api_key_env: str = "HERMES_API_SERVER_KEY"
     prompt: str = ("[pickup] Incoming call ringing on the Mac (caller: {caller}, "
-                   "from the Phone.app accessibility state). Tell Ayaan.")
+                   "from the Phone.app accessibility state).")
 
 
 @dataclass
 class LiveConfig:
     api_key_env: str = "GEMINI_API_KEY"
-    voice: str = "Charon"  # default male voice for gemini-live-1 (BidiGenerateContent)
-    duplex_voice: str = "Puck"  # default male voice for gemini-live-duplex-1 (Interactions Live)
+    key_state_file: str = ""  # empty = ~/.config/pickup/key_state.json (or PICKUP_KEY_STATE_FILE)
+    voice: str = "Jori"  # default voice for gemini-live-1 (BidiGenerateContent)
+    duplex_voice: str = "Jori"  # default voice for gemini-live-duplex-1 (Interactions Live)
     language: str = "en-US"
     thinking_level: str = ""
-    system: str = ""  # optional override; empty uses Toby live phone persona
-    toby_url: str = "http://192.168.68.129:8642/v1/chat/completions"
-    toby_model: str = "ayaan"
+    system: str = ""  # optional override; empty uses default live phone persona
+    toby_url: str = ""  # empty falls back to incoming.hermes_url
+    toby_model: str = ""  # empty falls back to incoming.hermes_model
     toby_api_key_env: str = "HERMES_API_SERVER_KEY"
     toby_session_id: str = ""  # empty falls back to llm.session_id
+    default_session_id: str = "pickup-live"
     enable_toby_tool: bool = True
     phone_poll_s: float = 1.0
     silence_hangup_s: float = 0.0  # 0 falls back to call.idle_hangup_s
@@ -126,8 +128,8 @@ class LiveConfig:
 @dataclass
 class CallLogConfig:
     enabled: bool = True
-    dir: str = ""  # empty = auto (detect/mount NAS share, fallback to local_dir)
-    nas_url: str = "//guest@192.168.68.129/Files"
+    dir: str = ""  # empty = auto (detect/mount NAS share if nas_url set, fallback to local_dir)
+    nas_url: str = ""  # optional SMB share URL, e.g. "//guest@nas.local/Files"
     nas_mount_point: str = "~/Library/Caches/pickup-nas"
     subdir: str = "pickup-calls"
     local_dir: str = "~/Library/Logs/pickup/calls"

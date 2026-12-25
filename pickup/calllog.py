@@ -45,7 +45,7 @@ def infer_ended_by(end_reason: str, explicit: str = "") -> str:
         return "agent"
     if reason in ("remote_hangup", "remote_close"):
         return "caller"
-    if reason in ("max_duration", "max_seconds", "idle", "silence", "timeout", "go_away"):
+    if reason in ("max_duration", "max_seconds", "idle", "silence", "timeout", "go_away", "no_answer"):
         return "timeout"
     return "unknown"
 
@@ -130,13 +130,10 @@ def _discover_mounted_nas_roots(cfg: Config) -> list[Path]:
             roots.append(p)
 
     smbfs_mounts = _mounted_smbfs_points()
-    preferred_names = ("Files", "nas-files", "nas-test")
-    # Prioritize /Volumes/Files and known paths among active smbfs mounts
+    mount_pt = Path(cfg.calllog.nas_mount_point).expanduser()
+    # Prioritize the configured nas_mount_point, then any other active smbfs mount
     for p in smbfs_mounts:
-        if p == Path("/Volumes/Files"):
-            _add(p)
-    for p in smbfs_mounts:
-        if p.name in preferred_names or p == Path(cfg.calllog.nas_mount_point).expanduser():
+        if p == mount_pt:
             _add(p)
     for p in smbfs_mounts:
         _add(p)

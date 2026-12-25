@@ -7,6 +7,10 @@ OUT="$HERE/dist/Pickup.app"
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS"
 cp "$HERE/app/Info.plist" "$OUT/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :PickupDir" "$OUT/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :PickupDir string $HERE" "$OUT/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :PickupBin" "$OUT/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :PickupBin string $HERE/.venv/bin/pickup" "$OUT/Contents/Info.plist"
 /usr/bin/swiftc -O -target arm64-apple-macos14.0 -framework AppKit "$HERE/app/pickup_app.swift" -o "$OUT/Contents/MacOS/Pickup"
 /usr/bin/codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || true
 echo "built $OUT"

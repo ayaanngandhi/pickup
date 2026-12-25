@@ -39,6 +39,7 @@ import requests
 
 from .audio import AudioIO, resample
 from .config import Config
+from .keys import KeyRing, format_reopens_in, is_quota_error, mask_key
 
 log = logging.getLogger("pickup.live")
 
@@ -53,7 +54,22 @@ INTERACTIONS_LIVE_WS_URL = (
 LIVE_IN_RATE = 16000
 LIVE_OUT_RATE = 24000
 DEFAULT_CHUNK_MS = 60
-END_CALL_DRAIN_MAX_S = 2.5
+END_CALL_MAX_WAIT_S = 12.0
+END_CALL_DRAIN_MAX_S = END_CALL_MAX_WAIT_S
+END_CALL_QUIET_FALLBACK_S = 1.0
+END_CALL_TAIL_MARGIN_S = 0.4
+END_CALL_MIN_EMPTY_S = 0.6
+END_CALL_POLL_S = 0.05
+
+_DUPLEX_TURN_DONE_EVENTS = frozenset({
+    "turn_complete",
+    "turn.complete",
+    "output.turn.complete",
+    "output.turn_complete",
+    "output.audio.stop",
+    "output.audio.done",
+    "response.done",
+})
 
 _ENDED_PHONE_STATES = frozenset({
     "idle",
@@ -126,19 +142,20 @@ def pcm16_b64_to_float32(b64_data: str, dst_rate: int = LIVE_OUT_RATE) -> np.nda
 
 def resolve_toby_session_id(cfg: Config, session_id: str = "") -> str:
     """Resolve X-Hermes-Session-Id for ask_toby in priority order:
-    explicit session_id -> cfg.call.session -> cfg.live.toby_session_id -> cfg.llm.session_id -> fallback.
+    explicit session_id -> cfg.call.session -> cfg.live.toby_session_id -> cfg.llm.session_id -> cfg.live.default_session_id.
     """
+    default_sid = (getattr(cfg.live, "default_session_id", "") or "pickup-live").strip()
     for cand in (
         session_id,
         getattr(cfg.call, "session", ""),
         cfg.live.toby_session_id,
         cfg.llm.session_id,
-        "pickup-live-20261225",
+        default_sid,
     ):
         val = (cand or "").strip()
         if val:
             return val
-    return "pickup-live-20261225"
+    return "pickup-live"
 
 
 def build_live_system_instruction(
@@ -148,29 +165,33 @@ def build_live_system_instruction(
     duplex: bool = False,
     task: str = "",
 ) -> str:
-    """Build the Toby-on-a-live-phone-call system instruction."""
+    """Build the live phone-call system instruction."""
     base = (getattr(cfg.live, "system", "") or "").strip()
     if not base:
         base = (
-            "You are Toby, an AI assistant on a live phone call on behalf of Ayaan. "
+            "You are an AI assistant on a live phone call. "
             "Keep replies to one or two short, natural spoken sentences. "
             "Reply in the caller's language; if you speak Hindi, write any transcript in Devanagari script. "
             "If you did not catch something, ask briefly. "
             "You can answer simple conversational turns directly, or call ask_toby when you need "
-            "Ayaan's personal context, calendar, messages, or a decision from Toby."
+            "personal context, calendar, messages, or a decision from the primary assistant."
         )
     if "end_call" not in base:
         base += f"\n\n{END_CALL_INSTRUCTION}"
     task_text = (task or "").strip()
     if task_text:
-        base += f"\n\nCALL BRIEFING (from Toby — Ayaan's Hermes agent):\n{task_text}"
+        base += f"\n\nCALL BRIEFING:\n{task_text}"
         base += (
-            "\n\nAs soon as the call connects, start the call yourself with a brief, "
-            "natural greeting and kick off the conversation based on the CALL BRIEFING above."
+            "\n\nThe call has just been picked up — greet the caller now (short, natural), "
+            "then follow the CALL BRIEFING above."
         )
     elif duplex and greeting:
         base += (
-            f" As soon as the call connects, greet the caller briefly by saying: {greeting}"
+            f"\n\nThe call has just been picked up — greet the caller now by saying: {greeting}"
+        )
+    elif duplex:
+        base += (
+            "\n\nThe call has just been picked up — greet the caller now (short, natural)."
         )
     return base
 
@@ -182,16 +203,16 @@ def query_toby_brain(
     *,
     session_id: str = "",
 ) -> str:
-    """Call the Hermes/Toby OpenAI-compatible endpoint for the ask_toby tool."""
+    """Call the configured OpenAI-compatible assistant endpoint for the ask_toby tool."""
     live_cfg = cfg.live
-    url = (live_cfg.toby_url or cfg.incoming.hermes_url or "http://192.168.68.129:8642/v1/chat/completions").strip()
+    url = (live_cfg.toby_url or cfg.incoming.hermes_url or "http://127.0.0.1:8642/v1/chat/completions").strip()
     if not url.endswith("/chat/completions"):
         url = url.rstrip("/") + "/chat/completions"
-    model = (live_cfg.toby_model or cfg.incoming.hermes_model or "ayaan").strip()
+    model = (live_cfg.toby_model or cfg.incoming.hermes_model or "default").strip()
     key_env = (live_cfg.toby_api_key_env or cfg.incoming.api_key_env or "HERMES_API_SERVER_KEY").strip()
     api_key = os.environ.get(key_env, "").strip()
     if not api_key:
-        return f"Toby is currently unreachable (missing {key_env})."
+        return f"Assistant backend is currently unreachable (missing {key_env})."
 
     resolved_session = resolve_toby_session_id(cfg, session_id)
     headers = {
@@ -233,7 +254,7 @@ def query_toby_brain(
 
 
 def _bidi_setup_payload(cfg: Config, model: str, greeting: str = "", task: str = "") -> dict[str, Any]:
-    voice = (cfg.live.voice or "Charon").strip()
+    voice = (cfg.live.voice or "Jori").strip()
     setup: dict[str, Any] = {
         "model": model,
         "generationConfig": {
@@ -296,7 +317,7 @@ def _bidi_setup_payload(cfg: Config, model: str, greeting: str = "", task: str =
 
 
 def _interactions_create_payload(cfg: Config, model: str, greeting: str = "", task: str = "") -> dict[str, Any]:
-    voice = (cfg.live.duplex_voice or "Puck").strip()
+    voice = (cfg.live.duplex_voice or "Jori").strip()
     language = (cfg.live.language or "en-US").strip()
     gen_cfg: dict[str, Any] = {
         "speech_config": [{"voice": voice, "language": language}],
@@ -367,6 +388,9 @@ class _PlaybackWorker:
         self._pending = 0
         self._idle_evt = threading.Event()
         self._idle_evt.set()
+        self._last_chunk_dur_s: float = 0.0
+        self._last_write_done_at: float | None = None
+        self._last_idle_at: float = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="pickup-live-play", daemon=True)
 
     def start(self) -> None:
@@ -390,10 +414,22 @@ class _PlaybackWorker:
             except queue.Empty:
                 break
         if dropped:
+            now = time.monotonic()
             with self._lock:
                 self._pending = max(0, self._pending - dropped)
                 if self._pending == 0:
+                    self._last_idle_at = now
                     self._idle_evt.set()
+
+    def drain_state(self) -> tuple[bool, float, float | None, float]:
+        """Return (is_idle, last_chunk_dur_s, last_write_done_at, last_idle_at)."""
+        with self._lock:
+            return (
+                self._pending == 0,
+                self._last_chunk_dur_s,
+                self._last_write_done_at,
+                self._last_idle_at,
+            )
 
     def wait_drained(self, timeout: float = END_CALL_DRAIN_MAX_S) -> bool:
         """Block until all enqueued audio has finished writing, or until timeout."""
@@ -409,6 +445,7 @@ class _PlaybackWorker:
             self._idle_evt.set()
 
     def _run(self) -> None:
+        out_rate = float(getattr(self.audio, "out_rate", LIVE_OUT_RATE) or LIVE_OUT_RATE)
         while not self._stop.is_set():
             try:
                 item = self._q.get(timeout=0.1)
@@ -416,15 +453,20 @@ class _PlaybackWorker:
                 continue
             if item is None:
                 break
+            chunk_dur_s = float(len(item)) / out_rate if out_rate > 0 else 0.0
             try:
                 self.audio.write(item)
             except Exception as exc:
                 log.warning("live audio write failed: %s", exc)
                 break
             finally:
+                now = time.monotonic()
                 with self._lock:
+                    self._last_chunk_dur_s = chunk_dur_s
+                    self._last_write_done_at = now
                     self._pending = max(0, self._pending - 1)
                     if self._pending == 0:
+                        self._last_idle_at = now
                         self._idle_evt.set()
 
 
@@ -444,6 +486,7 @@ class GeminiLiveSession:
         task: str = "",
         session_id: str = "",
         call_logger: Any = None,
+        key_ring: KeyRing | None = None,
     ):
         if backend_id not in LIVE_BACKEND_MODELS:
             raise LiveError(f"unknown live backend: {backend_id!r}")
@@ -458,13 +501,24 @@ class GeminiLiveSession:
         self.call_logger = call_logger
         self.toby_fn = toby_fn or (lambda q: query_toby_brain(cfg, q, session_id=self.session_id))
         self.ws_factory = ws_factory
+        self.key_ring = key_ring or KeyRing(state_path=getattr(cfg.live, "key_state_file", "") or None)
 
-    def _api_key(self) -> str:
-        env_name = (self.cfg.live.api_key_env or "GEMINI_API_KEY").strip()
-        key = os.environ.get(env_name, "").strip()
-        if not key:
-            raise LiveError(f"{self.backend_id} unavailable: missing {env_name}")
-        return key
+    def _extra_key_env(self) -> str:
+        return (self.cfg.live.api_key_env or "GEMINI_API_KEY").strip()
+
+    def _ensure_keys_available(self) -> list[str]:
+        extra_env = self._extra_key_env()
+        all_keys = self.key_ring.keys_for("gemini", extra_env=extra_env)
+        if not all_keys:
+            raise LiveError(f"{self.backend_id} unavailable: missing {extra_env}")
+        healthy = self.key_ring.healthy_keys("gemini", extra_env=extra_env)
+        if not healthy:
+            _, reopen = self.key_ring.earliest_reopen("gemini", extra_env=extra_env)
+            raise LiveError(
+                f"{self.backend_id} unavailable: all {len(all_keys)} Gemini API key(s) exhausted"
+                + (f"; earliest reopens in {reopen}" if reopen else "")
+            )
+        return healthy
 
     def run(self, greeting: str = "", task: str | None = None) -> LiveSessionResult:
         return asyncio.run(self._run_async(greeting=greeting, task=task))
@@ -490,19 +544,87 @@ class GeminiLiveSession:
         return _AiohttpWsWrapper(session, ws)
 
     async def _run_async(self, greeting: str = "", task: str | None = None) -> LiveSessionResult:
-        result = LiveSessionResult()
         started = time.monotonic()
-        key = self._api_key()
+        extra_env = self._extra_key_env()
+        self._ensure_keys_available()
         effective_task = (self.task if task is None else (task or "")).strip()
 
-        ws_ctx = await self._open_ws(key)
+        result = LiveSessionResult()
+        tried_keys: set[str] = set()
+
+        while True:
+            key = self.key_ring.next_key("gemini", exclude=tried_keys, extra_env=extra_env)
+            if key is None:
+                all_keys = self.key_ring.keys_for("gemini", extra_env=extra_env)
+                _, reopen = self.key_ring.earliest_reopen("gemini", extra_env=extra_env)
+                msg = (
+                    f"all {len(all_keys)} Gemini API key(s) exhausted"
+                    + (f"; earliest reopens in {reopen}" if reopen else "")
+                )
+                result.end_reason = "quota_exhausted"
+                result.error = msg
+                result.duration_s = time.monotonic() - started
+                log.error("Gemini Live %s: %s", self.backend_id, msg)
+                if not result.setup_ok:
+                    raise LiveError(f"{self.backend_id} unavailable: {msg}")
+                return result
+
+            tried_keys.add(key)
+            rotated = await self._run_single_key(
+                key,
+                result,
+                started=started,
+                greeting=greeting,
+                effective_task=effective_task,
+            )
+            if not rotated:
+                result.duration_s = time.monotonic() - started
+                return result
+
+            next_cand = self.key_ring.next_key("gemini", exclude=tried_keys, extra_env=extra_env)
+            if next_cand is not None:
+                log.warning(
+                    "Gemini Live key %s exhausted; rotating to %s",
+                    mask_key(key),
+                    mask_key(next_cand),
+                )
+
+    async def _run_single_key(
+        self,
+        key: str,
+        result: LiveSessionResult,
+        *,
+        started: float,
+        greeting: str,
+        effective_task: str,
+    ) -> bool:
+        """Run one connection attempt with ``key``. Returns True if caller should rotate to next key."""
+        try:
+            ws_ctx = await self._open_ws(key)
+        except Exception as exc:
+            if is_quota_error(exc):
+                until = self.key_ring.mark_exhausted("gemini", key, str(exc))
+                reopen = format_reopens_in(until - time.time())
+                log.warning(
+                    "Gemini Live connect quota error on %s (%s); reopens in %s",
+                    mask_key(key),
+                    str(exc)[:160],
+                    reopen,
+                )
+                return True
+            raise
+
         playback = _PlaybackWorker(self.audio)
         playback.start()
 
         stop_evt = asyncio.Event()
         last_activity = [time.monotonic()]
+        last_model_output = [0.0]
+        end_call_requested_at: list[float | None] = [None]
+        turn_done_after_end_call = [False]
         active_tools = [0]
         end_claimed = [False]
+        rotate_reason: list[str] = [""]
         ws_send_lock = asyncio.Lock()
 
         async def send_json(obj: dict[str, Any]) -> None:
@@ -552,50 +674,76 @@ class GeminiLiveSession:
 
             msg = await asyncio.wait_for(ws_ctx.receive_json(), timeout=20.0)
             if msg is None:
+                close_reason = str(getattr(ws_ctx, "last_close_reason", "") or "")
+                if is_quota_error(close_reason):
+                    self.key_ring.mark_exhausted("gemini", key, close_reason)
+                    return True
                 result.end_reason = "remote_close"
                 result.error = "WebSocket closed before setup completed"
-                return result
+                return False
             if self.protocol == "interactions":
                 if msg.get("event_type") == "error":
                     err = msg.get("error", {})
+                    err_code = err.get("code")
+                    err_msg = f"{err_code or 'error'}: {err.get('message', str(err))}"
+                    if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
+                        until = self.key_ring.mark_exhausted("gemini", key, err_msg)
+                        log.warning(
+                            "Gemini Live Duplex setup quota error on %s; reopens in %s",
+                            mask_key(key),
+                            format_reopens_in(until - time.time()),
+                        )
+                        return True
                     result.end_reason = "error"
-                    result.error = f"{err.get('code', 'error')}: {err.get('message', str(err))}"
+                    result.error = err_msg
                     log.error("Gemini Live Duplex setup error: %s", result.error)
-                    return result
+                    return False
                 if msg.get("event_type") != "interaction.created":
                     log.warning("Unexpected first duplex event: %s", msg.get("event_type"))
                 result.setup_ok = True
-                log.info("live duplex connected (%s, id=%s)", self.model, msg.get("interaction_id", ""))
+                log.info("live duplex connected (%s, key=%s, id=%s)", self.model, mask_key(key), msg.get("interaction_id", ""))
             else:
+                if "error" in msg:
+                    err = msg.get("error") or {}
+                    err_code = err.get("code") if isinstance(err, dict) else None
+                    err_msg = (
+                        f"{err_code or 'error'}: {err.get('message', str(err))}"
+                        if isinstance(err, dict)
+                        else str(err)
+                    )
+                    if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
+                        until = self.key_ring.mark_exhausted("gemini", key, err_msg)
+                        log.warning(
+                            "Gemini Live Bidi setup quota error on %s; reopens in %s",
+                            mask_key(key),
+                            format_reopens_in(until - time.time()),
+                        )
+                        return True
+                    result.end_reason = "error"
+                    result.error = err_msg
+                    log.error("Gemini Live Bidi setup error: %s", result.error)
+                    return False
                 if "setupComplete" not in msg:
                     log.warning("Unexpected first bidi message: %s", list(msg.keys()))
                 result.setup_ok = True
-                log.info("live bidi connected (%s)", self.model)
+                log.info("live bidi connected (%s, key=%s)", self.model, mask_key(key))
                 if effective_task:
                     kickoff = (
-                        "The call just connected. Start the call now with a brief, natural "
-                        "greeting and kick off the conversation based on your CALL BRIEFING."
+                        "The call has just been picked up — greet the caller now (short, natural), "
+                        "then follow the CALL BRIEFING."
                     )
                     if greeting:
                         kickoff += f" You may open with: {greeting}"
-                    await send_json({
-                        "clientContent": {
-                            "turns": [{"role": "user", "parts": [{"text": kickoff}]}],
-                            "turnComplete": True,
-                        }
-                    })
                 elif greeting:
-                    await send_json({
-                        "clientContent": {
-                            "turns": [
-                                {
-                                    "role": "user",
-                                    "parts": [{"text": f"The call just connected. Greet the caller by saying: {greeting}"}],
-                                }
-                            ],
-                            "turnComplete": True,
-                        }
-                    })
+                    kickoff = f"The call has just been picked up — greet the caller now by saying: {greeting}"
+                else:
+                    kickoff = "The call has just been picked up — greet the caller now (short, natural)."
+                await send_json({
+                    "clientContent": {
+                        "turns": [{"role": "user", "parts": [{"text": kickoff}]}],
+                        "turnComplete": True,
+                    }
+                })
 
             last_activity[0] = time.monotonic()
 
@@ -653,6 +801,49 @@ class GeminiLiveSession:
                             }
                         })
 
+            async def wait_end_call_quiescence() -> None:
+                deadline = time.monotonic() + END_CALL_MAX_WAIT_S
+                while not stop_evt.is_set():
+                    now = time.monotonic()
+                    if now >= deadline:
+                        log.warning(
+                            "end_call drain cap reached (%.1fs); stopping session",
+                            END_CALL_MAX_WAIT_S,
+                        )
+                        break
+
+                    req_at = end_call_requested_at[0] or now
+                    quiet_since = max(req_at, last_model_output[0])
+                    turn_quiet = (
+                        turn_done_after_end_call[0]
+                        or (now - quiet_since) >= END_CALL_QUIET_FALLBACK_S
+                    )
+
+                    if turn_quiet:
+                        is_idle, last_dur, last_write_at, last_idle_at = playback.drain_state()
+                        if is_idle:
+                            if last_write_at is not None:
+                                tail_needed = last_dur + END_CALL_TAIL_MARGIN_S
+                                write_elapsed = now - last_write_at
+                                empty_elapsed = now - last_idle_at
+                                tail_ok = (
+                                    write_elapsed >= tail_needed
+                                    and empty_elapsed >= END_CALL_MIN_EMPTY_S
+                                )
+                            else:
+                                tail_ok = True
+                            if tail_ok:
+                                break
+                        else:
+                            rem = max(0.0, min(END_CALL_POLL_S, deadline - now))
+                            if rem > 0:
+                                await asyncio.to_thread(playback.wait_drained, rem)
+                            continue
+
+                    rem = max(0.0, min(END_CALL_POLL_S, deadline - now))
+                    if rem > 0:
+                        await asyncio.sleep(rem)
+
             async def handle_tool_call(call_id: str, name: str, args: dict[str, Any]) -> None:
                 active_tools[0] += 1
                 last_activity[0] = time.monotonic()
@@ -668,13 +859,12 @@ class GeminiLiveSession:
                                     pass
                             return
                         end_claimed[0] = True
+                        end_call_requested_at[0] = time.monotonic()
                         result.end_reason = "agent_hangup"
                         result.ended_by = "agent"
                         result.end_detail = reason
-                        log.info("tool end_call(reason=%r)", reason)
+                        log.info("tool end_call(reason=%r); queuing hangup behind speech", reason)
                         event_line = f"[agent ended call: {reason}]" if reason else "[agent ended call]"
-                        if self.call_logger is not None:
-                            self.call_logger.add_event(event_line)
                         try:
                             await send_tool_response(
                                 call_id,
@@ -683,9 +873,12 @@ class GeminiLiveSession:
                             )
                         except Exception as exc:
                             log.warning("end_call ack send failed: %s", exc)
-                        # Let any final goodbye audio finish playing (up to END_CALL_DRAIN_MAX_S).
-                        await asyncio.to_thread(playback.wait_drained, END_CALL_DRAIN_MAX_S)
-                        stop_evt.set()
+                        try:
+                            await wait_end_call_quiescence()
+                        finally:
+                            if self.call_logger is not None:
+                                self.call_logger.add_event(event_line)
+                            stop_evt.set()
                         return
 
                     if name == "ask_toby":
@@ -730,6 +923,9 @@ class GeminiLiveSession:
                     except asyncio.TimeoutError:
                         continue
                     if data is None:
+                        if end_call_requested_at[0] is not None:
+                            turn_done_after_end_call[0] = True
+                            break
                         if result.end_reason == "unknown":
                             result.end_reason = "remote_close"
                         stop_evt.set()
@@ -739,17 +935,28 @@ class GeminiLiveSession:
                         et = data.get("event_type", "")
                         if et == "error":
                             err = data.get("error", {})
+                            err_code = err.get("code")
+                            err_msg = f"{err_code or 'error'}: {err.get('message', str(err))}"
+                            if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
+                                self.key_ring.mark_exhausted("gemini", key, err_msg)
+                                rotate_reason[0] = err_msg
+                                stop_evt.set()
+                                break
                             result.end_reason = "error"
-                            result.error = f"{err.get('code', 'error')}: {err.get('message', str(err))}"
+                            result.error = err_msg
                             log.error("Gemini Live Duplex error: %s", result.error)
                             stop_evt.set()
                             break
                         elif et == "output.audio.append":
                             b64 = data.get("data") or ""
                             if b64:
-                                last_activity[0] = time.monotonic()
+                                now_audio = time.monotonic()
+                                last_activity[0] = now_audio
+                                last_model_output[0] = now_audio
+                                if end_call_requested_at[0] is not None:
+                                    turn_done_after_end_call[0] = False
                                 if result.ttfa_s is None:
-                                    result.ttfa_s = time.monotonic() - started
+                                    result.ttfa_s = now_audio - started
                                 samples = pcm16_b64_to_float32(b64, self.audio.out_rate)
                                 result.audio_bytes_out += len(base64.b64decode(b64))
                                 if self.call_logger is not None:
@@ -768,7 +975,10 @@ class GeminiLiveSession:
                             txt = str(data.get("text") or data.get("delta") or "")
                             if tid in duplex_tr and txt:
                                 duplex_tr[tid][1].append(txt)
-                                last_activity[0] = time.monotonic()
+                                now_tr = time.monotonic()
+                                last_activity[0] = now_tr
+                                if duplex_tr[tid][0] != "user":
+                                    last_model_output[0] = now_tr
                         elif et == "output.transcript.stop":
                             tid = str(data.get("transcript_id") or "")
                             entry = duplex_tr.pop(tid, None)
@@ -782,12 +992,17 @@ class GeminiLiveSession:
                                             self.call_logger.add_transcript("caller", text)
                                         pending_caller.append(text)
                                     else:
+                                        last_model_output[0] = time.monotonic()
                                         log.info("bot: %s", text)
                                         if self.call_logger is not None:
                                             self.call_logger.add_transcript("bot", text)
                                         c_text = " ".join(pending_caller).strip()
                                         pending_caller.clear()
                                         record_turn(c_text, text)
+                        elif et in _DUPLEX_TURN_DONE_EVENTS:
+                            last_activity[0] = time.monotonic()
+                            if end_call_requested_at[0] is not None:
+                                turn_done_after_end_call[0] = True
                         elif et == "function_call":
                             call_id = str(data.get("call_id") or data.get("id") or "")
                             name = str(data.get("name") or "")
@@ -800,6 +1015,9 @@ class GeminiLiveSession:
                             if name:
                                 spawn_tool(call_id, name, args)
                         elif et in ("interaction.completed", "interaction.cancelled", "go_away"):
+                            if end_call_requested_at[0] is not None:
+                                turn_done_after_end_call[0] = True
+                                break
                             if not end_claimed[0] and result.end_reason == "unknown":
                                 result.end_reason = "go_away" if et == "go_away" else "remote_close"
                                 result.ended_by = "timeout" if et == "go_away" else "caller"
@@ -807,8 +1025,30 @@ class GeminiLiveSession:
                             break
                     else:
                         # BidiGenerateContent protocol
+                        if "error" in data:
+                            err = data.get("error") or {}
+                            err_code = err.get("code") if isinstance(err, dict) else None
+                            err_msg = (
+                                f"{err_code or 'error'}: {err.get('message', str(err))}"
+                                if isinstance(err, dict)
+                                else str(err)
+                            )
+                            if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
+                                self.key_ring.mark_exhausted("gemini", key, err_msg)
+                                rotate_reason[0] = err_msg
+                                stop_evt.set()
+                                break
+                            result.end_reason = "error"
+                            result.error = err_msg
+                            log.error("Gemini Live Bidi error: %s", result.error)
+                            stop_evt.set()
+                            break
+
                         if "goAway" in data:
                             log.info("Gemini Live goAway: %s", data["goAway"])
+                            if end_call_requested_at[0] is not None:
+                                turn_done_after_end_call[0] = True
+                                break
                             if not end_claimed[0] and result.end_reason == "unknown":
                                 result.end_reason = "go_away"
                                 result.ended_by = "timeout"
@@ -837,7 +1077,9 @@ class GeminiLiveSession:
                         out_tr = sc.get("outputTranscription")
                         if isinstance(out_tr, dict) and out_tr.get("text"):
                             bidi_out_buf.append(str(out_tr["text"]))
-                            last_activity[0] = time.monotonic()
+                            now_tr = time.monotonic()
+                            last_activity[0] = now_tr
+                            last_model_output[0] = now_tr
 
                         mt = sc.get("modelTurn") or {}
                         for part in mt.get("parts") or []:
@@ -846,9 +1088,13 @@ class GeminiLiveSession:
                                 mime = str(inline.get("mimeType") or "")
                                 if "audio" in mime or not mime:
                                     b64 = inline["data"]
-                                    last_activity[0] = time.monotonic()
+                                    now_audio = time.monotonic()
+                                    last_activity[0] = now_audio
+                                    last_model_output[0] = now_audio
+                                    if end_call_requested_at[0] is not None:
+                                        turn_done_after_end_call[0] = False
                                     if result.ttfa_s is None:
-                                        result.ttfa_s = time.monotonic() - started
+                                        result.ttfa_s = now_audio - started
                                     samples = pcm16_b64_to_float32(b64, self.audio.out_rate)
                                     result.audio_bytes_out += len(base64.b64decode(b64))
                                     if self.call_logger is not None:
@@ -856,8 +1102,12 @@ class GeminiLiveSession:
                                     playback.enqueue(samples)
                             elif "text" in part and part["text"] and not out_tr:
                                 bidi_out_buf.append(str(part["text"]))
+                                last_model_output[0] = time.monotonic()
 
                         if sc.get("turnComplete"):
+                            last_activity[0] = time.monotonic()
+                            if end_call_requested_at[0] is not None:
+                                turn_done_after_end_call[0] = True
                             c_text = "".join(bidi_in_buf).strip()
                             b_text = "".join(bidi_out_buf).strip()
                             bidi_in_buf.clear()
@@ -871,6 +1121,8 @@ class GeminiLiveSession:
                                 if self.call_logger is not None:
                                     self.call_logger.add_transcript("bot", b_text)
                             record_turn(c_text, b_text)
+                        elif sc.get("generationComplete") and end_call_requested_at[0] is not None:
+                            turn_done_after_end_call[0] = True
 
                 # Flush any remaining caller text
                 if pending_caller:
@@ -972,8 +1224,7 @@ class GeminiLiveSession:
                 await ws_ctx.close()
             except Exception:
                 pass
-            result.duration_s = time.monotonic() - started
-        return result
+        return bool(rotate_reason[0]) and not end_claimed[0]
 
 
 def _put_drop_oldest(q: asyncio.Queue, item: Any) -> None:
@@ -994,6 +1245,7 @@ class _AiohttpWsWrapper:
     def __init__(self, session: Any, ws: Any):
         self._session = session
         self._ws = ws
+        self.last_close_reason: str = ""
 
     async def send_json(self, obj: dict[str, Any]) -> None:
         await self._ws.send_json(obj)
@@ -1007,9 +1259,11 @@ class _AiohttpWsWrapper:
             return json.loads(raw)
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
             if msg.data or msg.extra:
+                self.last_close_reason = f"{msg.data} {msg.extra}".strip()
                 log.info("live ws closed: code=%s reason=%s", msg.data, msg.extra)
             return None
         if msg.type == aiohttp.WSMsgType.ERROR:
+            self.last_close_reason = str(self._ws.exception() or "")
             log.error("live ws error: %s", self._ws.exception())
             return None
         return None

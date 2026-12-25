@@ -179,6 +179,8 @@ def _cmd_brains(args) -> int:
             menu_label = spec.label
         elif "needs " in reason:
             menu_label = f"{spec.label} (needs key)"
+        elif "exhausted" in reason:
+            menu_label = f"{spec.label} ({reason})"
         else:
             menu_label = f"{spec.label} (not wired yet)"
         rows.append({
@@ -412,6 +414,30 @@ def _cmd_call(args) -> int:
     return 0
 
 
+def _cmd_keys(args) -> int:
+    from .keys import KeyRing
+
+    cfg = load_config(args.config)
+    ring = KeyRing(state_path=cfg.live.key_state_file or None)
+    data = ring.status(provider=args.provider)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    for prov in data["providers"]:
+        print(f"{prov['label']} ({prov['healthy']}/{prov['total']} ok)")
+        if not prov["keys"]:
+            print(f"  (no keys set — set {prov['list_env']} or {prov['single_env']})")
+            continue
+        for k in prov["keys"]:
+            mark = "*" if k["active"] else " "
+            if k["status"] == "exhausted":
+                print(f" {mark} {k['masked']}  exhausted · reopens in {k['reopens_in']}")
+            else:
+                print(f" {mark} {k['masked']}  ok")
+    return 0
+
+
 def _cmd_calls(args) -> int:
     from .calllog import list_call_logs
 
@@ -481,8 +507,13 @@ def main(argv: list[str] | None = None) -> int:
     bs.set_defaults(fn=_cmd_brains)
 
     b = sub.add_parser("brain", help="switch active LLM/brain preset in config.toml")
-    b.add_argument("id", help="brain id: hermes | nvidia | gemini_live_1 | gemini_live_duplex_1")
+    b.add_argument("id", help="brain id: gemini_live_1 | gemini_live_duplex_1 | hermes | nvidia")
     b.set_defaults(fn=_cmd_brain)
+
+    ks = sub.add_parser("keys", help="show API key pools and quota exhaustion state by provider")
+    ks.add_argument("--json", action="store_true", help="emit JSON (used by Pickup.app)")
+    ks.add_argument("--provider", default=None, help="filter to one provider id (e.g. gemini)")
+    ks.set_defaults(fn=_cmd_keys)
 
     t = sub.add_parser("selftest", help="offline end-to-end loop (or --tts <backend> / --live)")
     t.add_argument("--line", default=None, help="what the fake caller says")

@@ -1,113 +1,90 @@
 # pickup
 
-**An AI phone-call pipeline.** Your MacBook acts as the audio bridge for your
-iPhone's cellular line: pickup dials through Continuity ("Calls on Other
-Devices"), listens to the caller, thinks, and talks back — then hangs up.
+**An open-source AI phone-call pipeline for macOS.** Your Mac acts as the audio
+bridge for your iPhone's cellular line via Continuity ("Calls on Other Devices"):
+`pickup` dials, waits until the call is actually picked up, runs a real-time voice
+conversation, records the call, and hangs up cleanly.
+
+Nothing in this repository is tied to a single machine or host — every device name,
+endpoint URL, model, voice, key pool, and storage path is driven by
+`~/.config/pickup/config.toml`, `~/.config/pickup/env`, or `PICKUP_*` environment
+variables.
 
 ```
-               MacBook Pro (this repo runs here)
-   +--------------------------------------------------------------+
-   |  FaceTime  <-- BlackHole 2ch (virtual audio) -->  pickup     |
-   |     |                                              |         |
-   |     | Continuty call to iPhone's SIM                |         |
-   +-----|-----------------------------------------------|---------+
-         v                                                v
-   iPhone 11 (SIM)  ---cellular call--->  Restaurant   STT -> LLM -> TTS
+                      macOS (pickup runs here)
+   +---------------------------------------------------------------+
+   |  Phone.app  <-- CallBridgeSpk / CallBridgeMic -->  pickup     |
+   |      |                                                |       |
+   |      | Continuity call via iPhone SIM                 |       |
+   +------|------------------------------------------------|-------+
+          v                                                v
+     iPhone SIM  ---cellular call--->  Caller      Gemini Live S2S (primary)
+                                                   or STT -> OpenAI-compat LLM -> TTS
 ```
 
-## Status — v0.1.0 (the core loop)
+## Key features
 
-- [x] Audio I/O abstraction: `SoundDeviceIO` (real devices) / `FileIO` (offline)
-- [x] Energy-based endpointing (VAD) — half-duplex turn taking
-- [x] STT: Groq `whisper-large-v3-turbo` (REST)
-- [x] LLM: any OpenAI-compatible chat endpoint (default: DeepSeek v4.1 Flash via opencode-go)
-- [x] TTS: `edge-tts` (Voices: en-IN-NeerjaNeural / hi-IN-SwaraNeural), mp3 decoded with macOS `afconvert`
-- [x] Dial / hang up via the macOS 27 Phone app (see below; older macOS: FaceTime + System Events)
-- [x] `pickup doctor` diagnostics
-- [x] `Pickup.app` — menu-bar app in /Applications (Call…, Self-test, Watch incoming calls, Quit)
-- [x] `pickup watch` — incoming-call detection (Phone app AX via Hammerspoon) → Hermes agent turn
-- [ ] BlackHole install + real call (needs admin / Accessibility permission) — see docs/PROGRESS.md
-- See `docs/ROADMAP.md` for what's next (barge-in, incoming calls, tool calls…)
+- **Primary provider: Gemini Live S2S** — `gemini_live_1` (BidiGenerateContent) and
+  `gemini_live_duplex_1` (Live Interactions full-duplex), default voice **`Jori`**,
+  with built-in `ask_toby` and `end_call` tool support.
+- **Multi-key rotation pool (`pickup keys`)** — configure `GEMINI_API_KEYS` as a
+  comma-separated list; on HTTP 429 / `RESOURCE_EXHAUSTED`, `pickup` marks the key
+  exhausted with its reset window (parsed retry hint, 60s for RPM, or next midnight
+  Pacific for RPD) and rotates automatically.
+- **Any OpenAI-compatible LLM** — for the classic `STT → LLM → TTS` pipeline (or
+  the `ask_toby` helper), point `[llm]` at Ollama, vLLM, OpenRouter, NVIDIA NIM,
+  LiteLLM, or any `/v1/chat/completions` endpoint.
+- **Pickup-only activation & recording** — the voice model and `CallLogger` start
+  only after the call is answered (no wasted quota or empty folders on unanswered
+  calls). Recording spans pickup → hangup into a single mixed 24 kHz `call.wav`.
+- **Menu-bar app (`Pickup.app`)** — switch TTS/Live voice, Brain preset, inspect
+  API **Keys ▸** (grouped by provider with reopen countdowns), start calls, and
+  watch for incoming calls.
 
 ## Quick start
 
 ```bash
 # macOS, Python 3.11+
-python3.12 -m venv .venv
+python3 -m venv .venv
 .venv/bin/pip install -e .
 
 mkdir -p ~/.config/pickup
 cp config.example.toml ~/.config/pickup/config.toml
 cat > ~/.config/pickup/env <<'EOF'
-GROQ_API_KEY=...
-OPENCODE_GO_API_KEY=...
+GEMINI_API_KEYS=your_key_1,your_key_2
 EOF
 chmod 600 ~/.config/pickup/env
 
-.venv/bin/pickup doctor            # what's ready, what's missing
-.venv/bin/pickup devices           # audio devices
-.venv/bin/pickup call +91XXXXXXXXXX
+.venv/bin/pickup doctor            # check Python, audio devices, keys, permissions
+.venv/bin/pickup keys              # inspect key pool & quota status
+.venv/bin/pickup devices           # list CoreAudio devices
+.venv/bin/pickup selftest          # offline end-to-end test (no network, no call)
+.venv/bin/pickup call +15551234567 --task "Ask if they have a table for 4 at 8 PM."
 ```
 
-`docs/SETUP.md` has the one-time macOS setup (BlackHole audio driver, FaceTime
-Continuity settings, the Accessibility permission for call control).
+## Documentation
 
-## Menu-bar app — `Pickup.app`
+- [**`docs/SETUP.md`**](docs/SETUP.md) — full fresh-Mac setup (venv, CallBridge virtual audio drivers, Phone.app routing, config & env, `Pickup.app` build, `pickup doctor`)
+- [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — system design, Gemini Live vs classic pipeline, pickup-only lifecycle, tools (`ask_toby`, `end_call`), single-file `call.wav` call logs, key ring, and `Pickup.app`
+- [**`docs/PROVIDERS.md`**](docs/PROVIDERS.md) — Gemini Live setup, voice `Jori`, key-ring rotation & expiry semantics, and examples for any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, NVIDIA NIM, Hermes)
+- [**`docs/ROADMAP.md`**](docs/ROADMAP.md) & [**`docs/PROGRESS.md`**](docs/PROGRESS.md) — roadmap and development log
 
-`bash scripts/build_app.sh` compiles `app/pickup_app.swift` with `swiftc` (no Xcode
-needed — **pin `-target arm64-apple-macos14.0`** or the binary's minos is 28.0 and
-LaunchServices refuses it with −10825) and installs `/Applications/Pickup.app`.
-It shows a phone icon in the menu bar (top right): **Call a number…**, **Self-test**,
-**Watch for incoming calls**, **Open log**, **Quit Pickup**. Calls are run by the
-`pickup` CLI (which routes system audio to BlackHole for the call and restores after).
+## CLI overview
 
-## Incoming calls — `pickup watch`
-
-`pickup watch` polls Phone.app's Accessibility tree (`scripts/macos/phone_state.lua`
-through Hammerspoon's `hs` CLI): `idle | confirm | active | incoming`. When the state
-becomes `incoming` it POSTs to Hermes' OpenAI-compatible API server
-(`incoming.hermes_url`, model `ayaan`, key env `HERMES_API_SERVER_KEY`) — that starts
-an agent turn, i.e. the agent "sees" the ring. `pickup watch --once` prints the
-current state. Alternatives if AX is unreliable: stream
-`log stream --predicate 'process == "callservicesd"'` for TelephonyUtilities ring
-events, or CallHistoryDB (TCC-protected, needs Full Disk Access).
-
-## macOS 27 note: it's the Phone app, not FaceTime
-
-`open tel://<number>` opens **Phone.app** (bundle `com.apple.mobilephone`), which
-shows a "Click to Call" popover with a **Call** button. There is no AppleScript
-dictionary and `/usr/bin/osascript` has no Accessibility permission by default — we
-drive it through Hammerspoon's AX API instead (`scripts/macos/phone_confirm.lua`,
-`phone_hangup.lua`, via `hs -c 'return dofile("…")'`). The call then runs on the
-paired iPhone ("Using Your iPhone…"). Calls need:
-
-- Hammerspoon running with Accessibility (it is, on this Mac)
-- system default input/output pointed at BlackHole during the call (done by
-  `CallSession`: `audio.get_default_devices()/set_default_devices()` via `hs`)
-- BlackHole 2ch opened at 48 kHz and resampled in software (see `audio.py`)
-
-## Layout
-
-```
-pickup/
-  config.py      dataclass config, TOML file + PICKUP_* env overrides
-  audio.py       AudioIO ABC, SoundDeviceIO, FileIO, wav helpers
-  vad.py         Listener — energy-gated utterance endpointing
-  stt.py         GroqStt (whisper-large-v3-turbo), ScriptedStt
-  llm.py         ChatLlm (OpenAI-compatible), EchoLlm
-  tts.py         EdgeTts + decode_mp3 (afconvert)
-  telephony.py   Dialer — MacDialer (macOS 27 Phone app via Hammerspoon AX), MockDialer
-  incoming.py    phone_state() + watch() — incoming-call detection → Hermes API server
-  session.py     CallSession — dial -> greeting -> listen/think/speak loop -> hang up
-  doctor.py      environment checks
-  cli.py         pickup {doctor,devices,say,call}
-tests/           offline tests (FileIO + scripted components; no audio device needed)
-docs/            ARCHITECTURE.md, SETUP.md, ROADMAP.md
+```bash
+pickup doctor                      # environment & key-pool checks
+pickup keys [--json]               # provider key status & reopen countdowns
+pickup voices [--json] [--test]    # list TTS / Gemini Live backends
+pickup use <id>                    # switch active TTS / Live backend
+pickup brains [--json]             # list LLM / Live brain presets
+pickup brain <id>                  # switch active brain preset
+pickup call <number> [--task ...]  # dial & run a call (starts model on pickup)
+pickup calls [--json]              # list recorded call folders
+pickup sync-calls                  # sync local fallback call logs to NAS
+pickup watch [--once]              # watch Phone.app for incoming calls
+pickup selftest                    # offline loop test (no network / no quota)
 ```
 
 ## License
 
-MIT — see `LICENSE`.
-
-## Progress
-Dated log: `docs/PROGRESS.md`. Offline end-to-end check: `pickup selftest`.
+MIT — see [LICENSE](LICENSE).

@@ -101,15 +101,17 @@ def build_llm(cfg: Config) -> Llm:
     if backend == "echo":
         return EchoLlm()
     if backend == "openai_compat":
-        return ChatLlm(cfg.llm.base_url, os.environ.get(cfg.llm.api_key_env, ""), cfg.llm.model,
-                       cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
+        api_key_env = (cfg.llm.api_key_env or "").strip()
+        return ChatLlm(cfg.llm.base_url, os.environ.get(api_key_env, "") if api_key_env else "",
+                       cfg.llm.model, cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
                        headers=cfg.llm.headers, session_id=cfg.llm.session_id,
-                       model_options=cfg.llm.model_options, extra_body=cfg.llm.extra_body)
+                       model_options=cfg.llm.model_options, extra_body=cfg.llm.extra_body,
+                       allow_empty_key=(not api_key_env))
     if backend == "nvidia":
         base_url = cfg.llm.base_url if "nvidia.com" in (cfg.llm.base_url or "") else NVIDIA_DEFAULT_BASE_URL
         model = cfg.llm.model if (cfg.llm.model or "").startswith("nvidia/") else NVIDIA_DEFAULT_MODEL
         api_key_env = cfg.llm.api_key_env or NVIDIA_DEFAULT_API_KEY_ENV
-        if api_key_env == "HERMES_API_SERVER_KEY" or api_key_env == "OPENCODE_GO_API_KEY":
+        if api_key_env in ("HERMES_API_SERVER_KEY", "OPENCODE_GO_API_KEY", "OPENAI_API_KEY"):
             api_key_env = NVIDIA_DEFAULT_API_KEY_ENV
         extra_body = dict(cfg.llm.extra_body or {})
         extra_body.setdefault("chat_template_kwargs", {"enable_thinking": False})
@@ -118,10 +120,13 @@ def build_llm(cfg: Config) -> Llm:
                        headers=cfg.llm.headers, session_id="",
                        model_options={}, extra_body=extra_body)
     if backend in ("gemini_live_1", "gemini_live_duplex_1"):
+        from .keys import KeyRing
         spec = BRAIN_SPECS[backend]
-        has_key = bool(os.environ.get(spec.api_key_env, "").strip())
-        if not has_key:
-            raise LlmError(f"{spec.label} unavailable: missing {spec.api_key_env}")
+        avail, reason = KeyRing(cfg.live.key_state_file or None).availability("gemini")
+        if not avail:
+            if "needs " in reason:
+                raise LlmError(f"{spec.label} unavailable: missing {spec.api_key_env}")
+            raise LlmError(f"{spec.label} unavailable: {reason}")
         raise LlmError(f"{spec.label} is a live speech-to-speech call mode (runs via GeminiLiveSession)")
     raise ValueError(f"unknown llm backend: {backend!r}")
 
@@ -153,7 +158,7 @@ def build_tts(cfg: Config) -> Tts:
             voice=voice,
             voice_hi=voice_hi,
             out_rate=cfg.audio.out_rate,
-            worker_python=getattr(cfg.tts, "worker_python", "~/tts-eval/venv/bin/python"),
+            worker_python=getattr(cfg.tts, "worker_python", ""),
             ref_audio=getattr(cfg.tts, "ref_audio", ""),
         )
     if issubclass(cls, UnavailableLiveTts):
@@ -164,7 +169,8 @@ def build_tts(cfg: Config) -> Tts:
 class CallSession:
     def __init__(self, cfg: Config, *, audio: AudioIO | None = None, stt: Stt | None = None,
                  llm: Llm | None = None, tts: Tts | None = None, dialer: Dialer | None = None,
-                 on_turn=None, live_ws_factory=None, live_toby_fn=None, phone_state_fn=None):
+                 on_turn=None, live_ws_factory=None, live_toby_fn=None, phone_state_fn=None,
+                 wait_for_answer: bool | None = None):
         self.cfg = cfg
         self.audio = audio if audio is not None else build_audio(cfg)
         self.dialer = dialer if dialer is not None else MacDialer()
@@ -172,6 +178,7 @@ class CallSession:
         self.live_ws_factory = live_ws_factory
         self.live_toby_fn = live_toby_fn
         self.phone_state_fn = phone_state_fn
+        self.wait_for_answer = wait_for_answer
 
         explicit_pipeline = (stt is not None) or (llm is not None) or (tts is not None)
         self.live_backend = None if explicit_pipeline else live_backend_for(cfg)
@@ -262,7 +269,7 @@ class CallSession:
             if remaining <= 0:
                 break
             time.sleep(min(poll_interval, remaining))
-        log.warning("call not answered within %.0fs; continuing", timeout_s)
+        log.warning("call not answered within %.0fs", timeout_s)
         return False
 
     def run(
@@ -291,9 +298,9 @@ class CallSession:
             call_backend = self.live_backend
             call_model = live_model
             call_voice = (
-                (self.cfg.live.duplex_voice or "Puck")
+                (self.cfg.live.duplex_voice or "Jori")
                 if _proto == "interactions"
-                else (self.cfg.live.voice or "Charon")
+                else (self.cfg.live.voice or "Jori")
             )
             call_mode = "live"
         else:
@@ -302,25 +309,14 @@ class CallSession:
             call_voice = self.cfg.tts.voice
             call_mode = "pipeline"
 
-        call_logger = CallLogger(
-            self.cfg,
-            number=number,
-            mode=call_mode,
-            backend=call_backend,
-            model=call_model,
-            voice=call_voice,
-            task=task_text,
-            session_id=eff_session_id,
-        )
-        self._call_logger = call_logger
-        call_logger.start()
-
         if task_text and not self.live_backend and isinstance(self.llm, ChatLlm):
-            briefing_block = f"\n\nCALL BRIEFING (from Toby — Ayaan's Hermes agent):\n{task_text}"
+            briefing_block = f"\n\nCALL BRIEFING:\n{task_text}"
             if briefing_block not in (self.llm.system or ""):
                 self.llm.system = (self.llm.system or "") + briefing_block
 
-        started = time.monotonic()
+        call_logger: CallLogger | None = None
+        self._call_logger = None
+        started: float | None = None
         prev_defaults = None
         dialed = False
         extra_meta: dict[str, object] = {}
@@ -335,9 +331,41 @@ class CallSession:
             if number:
                 self.dialer.dial(number)
                 dialed = True
-                if sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
-                        and isinstance(self.dialer, MacDialer):
-                    self._wait_for_answer()
+                should_wait = (
+                    self.wait_for_answer
+                    if self.wait_for_answer is not None
+                    else (
+                        sys.platform == "darwin"
+                        and isinstance(self.audio, SoundDeviceIO)
+                        and isinstance(self.dialer, MacDialer)
+                    )
+                )
+                if should_wait:
+                    answered = self._wait_for_answer(poll_fn=self.phone_state_fn)
+                    if not answered:
+                        log.info(
+                            "call to %s was not answered; skipping voice model and call log",
+                            number,
+                        )
+                        result.end_reason = "no_answer"
+                        result.ended_by = "timeout"
+                        return result
+
+            # Recording window & voice model start only after pickup.
+            started = time.monotonic()
+            call_logger = CallLogger(
+                self.cfg,
+                number=number,
+                mode=call_mode,
+                backend=call_backend,
+                model=call_model,
+                voice=call_voice,
+                task=task_text,
+                session_id=eff_session_id,
+            )
+            self._call_logger = call_logger
+            call_logger.start()
+
             self.audio.start()
             if self.live_backend:
                 pstate_fn = self.phone_state_fn
@@ -437,20 +465,21 @@ class CallSession:
                     self.tts.close()
             except Exception:
                 pass
-            result.duration_s = time.monotonic() - started
+            result.duration_s = (time.monotonic() - started) if started is not None else 0.0
             result.ended_by = infer_ended_by(result.end_reason, result.ended_by)
-            try:
-                folder = call_logger.finish(
-                    turns=result.turns,
-                    end_reason=result.end_reason,
-                    ended_by=result.ended_by,
-                    duration_s=result.duration_s,
-                    extra_meta=extra_meta or None,
-                )
-                if folder is not None:
-                    result.log_dir = str(folder)
-            except Exception as exc:
-                log.warning("calllog finish failed: %s", exc)
+            if call_logger is not None:
+                try:
+                    folder = call_logger.finish(
+                        turns=result.turns,
+                        end_reason=result.end_reason,
+                        ended_by=result.ended_by,
+                        duration_s=result.duration_s,
+                        extra_meta=extra_meta or None,
+                    )
+                    if folder is not None:
+                        result.log_dir = str(folder)
+                except Exception as exc:
+                    log.warning("calllog finish failed: %s", exc)
             self._call_logger = None
             if prev_defaults and any(prev_defaults):
                 try:

@@ -50,10 +50,26 @@ def run_doctor(cfg: Config) -> int:
           "" if shutil.which("afconvert") else "only needed on macOS")
 
     # keys
+    from .keys import KeyRing
+    ring = KeyRing(state_path=cfg.live.key_state_file or None)
+    gemini_avail, gemini_reason = ring.availability("gemini")
+    gemini_total = len(ring.keys_for("gemini"))
+    _line(
+        OK if gemini_avail else WARN,
+        "Gemini Live key pool (GEMINI_API_KEYS / GEMINI_API_KEY)",
+        f"{len(ring.healthy_keys('gemini'))}/{gemini_total} healthy" if gemini_total else gemini_reason,
+    )
     for label, env_name in (("stt key", cfg.stt.api_key_env), ("llm key", cfg.llm.api_key_env)):
-        present = bool(os.environ.get(env_name))
-        _line(OK if present else FAIL, f"env {env_name} ({label})",
-              "set" if present else "missing — put it in ~/.config/pickup/env")
+        if not env_name:
+            _line(OK, f"{label}", "not required (local endpoint)")
+            continue
+        if env_name == "GEMINI_API_KEY":
+            present = gemini_avail
+            detail = f"{len(ring.healthy_keys('gemini'))}/{gemini_total} healthy" if present else gemini_reason
+        else:
+            present = bool(os.environ.get(env_name))
+            detail = "set" if present else "missing — put it in ~/.config/pickup/env"
+        _line(OK if present else FAIL, f"env {env_name} ({label})", detail)
         if not present:
             bad += 1
 

@@ -25,8 +25,8 @@ import numpy as np
 
 _DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 
-DEFAULT_REF_CHATTERBOX = os.path.expanduser("~/tts-eval/out/kokoro-82m__en.wav")
-DEFAULT_REF_F5 = os.path.expanduser("~/tts-eval/out/edge-tts__hi.wav")
+DEFAULT_REF_CHATTERBOX = os.path.expanduser(os.environ.get("PICKUP_TTS_REF_CHATTERBOX", ""))
+DEFAULT_REF_F5 = os.path.expanduser(os.environ.get("PICKUP_TTS_REF_F5", ""))
 DEFAULT_REF_F5_TEXT = "हाँ बिल्कुल, मैं अभी कॉल करता हूँ। आप बताइए, क्या कहना है?"
 
 

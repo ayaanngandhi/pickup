@@ -113,7 +113,7 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
         id="gemini_live_1",
         label="Gemini Live 1",
         kind="live",
-        default_voice="Charon",
+        default_voice="Jori",
         requires_env="GEMINI_API_KEY",
         wired=True,
         notes="Google Gemini Live API (BidiGenerateContent S2S, models/gemini-live-1).",
@@ -122,7 +122,7 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
         id="gemini_live_duplex_1",
         label="Gemini Live Duplex 1",
         kind="live",
-        default_voice="Puck",
+        default_voice="Jori",
         requires_env="GEMINI_API_KEY",
         wired=True,
         notes="Google Live Interactions API full-duplex S2S (gemini-live-duplex-1).",
@@ -253,12 +253,12 @@ class WorkerTts(Tts):
     default_voice_hi: str = ""
 
     def __init__(self, voice: str = "", voice_hi: str = "", out_rate: int = 24000,
-                 worker_python: str = "~/tts-eval/venv/bin/python",
+                 worker_python: str = "",
                  ref_audio: str = "", timeout: float = 120.0):
         self.voice = voice or self.default_voice
         self.voice_hi = voice_hi or self.default_voice_hi
         self.out_rate = out_rate
-        self.worker_python = os.path.expanduser(worker_python or "~/tts-eval/venv/bin/python")
+        self.worker_python = os.path.expanduser(worker_python) if worker_python else ""
         self.ref_audio = os.path.expanduser(ref_audio) if ref_audio else ""
         self.timeout = timeout
         self._proc: subprocess.Popen[str] | None = None
@@ -394,11 +394,19 @@ class UnavailableLiveTts(Tts):
         spec = TTS_SPECS.get(self.spec_id)
         label = spec.label if spec else self.spec_id
         env_name = spec.requires_env if spec else "GEMINI_API_KEY"
-        has_key = bool(os.environ.get(env_name, "").strip()) if env_name else True
-        if not has_key:
-            msg = f"{label} unavailable: missing {env_name}"
+        if env_name == "GEMINI_API_KEY":
+            from .keys import KeyRing
+            avail, reason = KeyRing().availability("gemini")
+            if not avail:
+                msg = f"{label} unavailable: missing {env_name}" if "needs " in reason else f"{label} unavailable: {reason}"
+            else:
+                msg = f"{label} is a live speech-to-speech call mode (use `pickup call`, not one-shot TTS)"
         else:
-            msg = f"{label} is a live speech-to-speech call mode (use `pickup call`, not one-shot TTS)"
+            has_key = bool(os.environ.get(env_name, "").strip()) if env_name else True
+            if not has_key:
+                msg = f"{label} unavailable: missing {env_name}"
+            else:
+                msg = f"{label} is a live speech-to-speech call mode (use `pickup call`, not one-shot TTS)"
         log.error("%s", msg)
         raise TtsError(msg)
 
@@ -423,7 +431,7 @@ TTS_BACKENDS: dict[str, type[Tts]] = {
 }
 
 
-def check_tts_backend(backend_id: str, worker_python: str = "~/tts-eval/venv/bin/python",
+def check_tts_backend(backend_id: str, worker_python: str = "",
                       ref_audio: str = "") -> tuple[bool, str]:
     """Check whether a TTS/Live backend is available on this machine (offline, no model load)."""
     if backend_id == "silent":
@@ -432,13 +440,23 @@ def check_tts_backend(backend_id: str, worker_python: str = "~/tts-eval/venv/bin
     if spec is None:
         return False, f"unknown backend: {backend_id}"
     if spec.requires_env:
-        has_key = bool(os.environ.get(spec.requires_env, "").strip())
-        if not spec.wired:
+        if spec.requires_env == "GEMINI_API_KEY":
+            from .keys import KeyRing
+            avail_key, key_reason = KeyRing().availability("gemini")
+            if not spec.wired:
+                if not avail_key:
+                    return False, f"{key_reason} / not wired yet"
+                return False, "not wired yet"
+            if not avail_key:
+                return False, key_reason
+        else:
+            has_key = bool(os.environ.get(spec.requires_env, "").strip())
+            if not spec.wired:
+                if not has_key:
+                    return False, f"needs {spec.requires_env} / not wired yet"
+                return False, "not wired yet"
             if not has_key:
-                return False, f"needs {spec.requires_env} / not wired yet"
-            return False, "not wired yet"
-        if not has_key:
-            return False, f"needs {spec.requires_env}"
+                return False, f"needs {spec.requires_env}"
     if backend_id == "edge":
         try:
             import importlib.util
@@ -450,7 +468,9 @@ def check_tts_backend(backend_id: str, worker_python: str = "~/tts-eval/venv/bin
         except Exception as exc:
             return False, str(exc)
     if spec.requires_worker:
-        py = os.path.expanduser(worker_python or "~/tts-eval/venv/bin/python")
+        if not (worker_python or "").strip():
+            return False, "worker_python not configured"
+        py = os.path.expanduser(worker_python)
         if not os.path.exists(py):
             return False, f"worker python missing ({py})"
         cmd = [py, str(WORKER_SCRIPT), "--check", backend_id]
@@ -470,6 +490,8 @@ def format_menu_label(spec: TtsBackendSpec, available: bool, reason: str) -> str
         return spec.label
     if spec.requires_env and "needs " in reason:
         return f"{spec.label} (needs key)"
+    if "exhausted" in reason:
+        return f"{spec.label} ({reason})"
     if not spec.wired:
         return f"{spec.label} (not wired yet)"
     return f"{spec.label} (unavailable)"
