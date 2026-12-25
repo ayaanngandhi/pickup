@@ -8,3 +8,4 @@ pickup.toml
 *.mp3
 *.log
 .DS_Store
+dist/

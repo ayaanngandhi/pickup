@@ -172,7 +172,9 @@ class CallSession:
                     and getattr(self.cfg.audio, "route_system_default", True):
                 from .audio import get_default_devices, set_default_devices
                 prev_defaults = get_default_devices()
-                set_default_devices(self.cfg.audio.input_device, self.cfg.audio.output_device)
+                # Phone.app's default input (mic) receives the bot's output_device (TTS),
+                # and Phone.app's default output (speaker) feeds the bot's input_device (STT).
+                set_default_devices(self.cfg.audio.output_device, self.cfg.audio.input_device)
             if number:
                 self.dialer.dial(number)
                 dialed = True
