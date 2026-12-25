@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from unittest import mock
+
 import numpy as np
 
 from pickup.audio import FileIO
@@ -22,8 +24,10 @@ from pickup.cli import main as cli_main
 from pickup.config import Config
 from pickup.keys import (
     KeyRing,
+    classify_key_error,
     compute_exhausted_until,
     format_reopens_in,
+    is_auth_key_error,
     is_quota_error,
     key_status_json,
     mask_key,
@@ -37,8 +41,9 @@ from pickup.live import (
     _interactions_create_payload,
     build_live_system_instruction,
 )
-from pickup.llm import BRAIN_SPECS, ChatLlm, brain_availability
-from pickup.session import CallSession, build_llm
+from pickup.llm import BRAIN_SPECS, ChatLlm, LlmError, brain_availability
+from pickup.session import CallSession, build_llm, build_stt
+from pickup.stt import GroqStt, SttError
 from pickup.telephony import MockDialer
 from pickup.tts import TTS_SPECS, check_tts_backend
 
@@ -59,10 +64,11 @@ class _TrackingFileIO(FileIO):
 
 
 class _FakeWs:
-    def __init__(self, incoming: list[dict | None]):
+    def __init__(self, incoming: list[dict | None], *, close_reason: str = ""):
         self._incoming = list(incoming)
         self.sent: list[dict] = []
         self.closed = False
+        self.last_close_reason = close_reason
 
     async def send_json(self, obj: dict) -> None:
         self.sent.append(obj)
@@ -407,6 +413,313 @@ class TestVoiceJoriAndOpenAiCompat(unittest.TestCase):
         llm = build_llm(cfg)
         self.assertIsInstance(llm, ChatLlm)
         self.assertNotIn("Authorization", llm._headers())
+
+
+class TestInvalidKeyRotationAndGenericPools(unittest.TestCase):
+    def test_auth_error_classification(self):
+        self.assertTrue(is_auth_key_error("HTTP 401 Unauthorized"))
+        self.assertTrue(is_auth_key_error("HTTP 403 Forbidden"))
+        self.assertTrue(is_auth_key_error("API_KEY_INVALID"))
+        self.assertTrue(is_auth_key_error("400 INVALID_ARGUMENT: API key not valid. Please pass a valid API key."))
+        self.assertTrue(is_auth_key_error("invalid api key provided"))
+        self.assertTrue(is_auth_key_error("API key expired. Please renew the API key."))
+        self.assertTrue(is_auth_key_error("UNAUTHENTICATED: missing credentials"))
+        self.assertTrue(is_auth_key_error("PERMISSION_DENIED: key does not have access"))
+        self.assertTrue(is_auth_key_error("bad", status_code=401))
+        self.assertTrue(is_auth_key_error("bad", status_code=403))
+
+        # Non-key errors must NOT be classified as auth or quota
+        self.assertFalse(is_auth_key_error("invalid argument"))
+        self.assertFalse(is_auth_key_error("400 INVALID_ARGUMENT: unknown voice name"))
+        self.assertFalse(is_auth_key_error("HTTP 500 Internal Server Error"))
+        self.assertFalse(is_auth_key_error("connection reset by peer"))
+
+        self.assertEqual(classify_key_error("HTTP 429 RESOURCE_EXHAUSTED"), "quota")
+        self.assertEqual(classify_key_error("HTTP 401 UNAUTHENTICATED"), "auth")
+        self.assertEqual(classify_key_error("API_KEY_INVALID"), "auth")
+        self.assertEqual(classify_key_error("something", status_code=403), "auth")
+        self.assertEqual(classify_key_error("something", status_code=429), "quota")
+        self.assertIsNone(classify_key_error("HTTP 500 Internal Server Error"))
+
+    def test_live_bidi_rotates_on_auth_errors_and_skips_invalid_key_keeping_model_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "key_state.json"
+            k1 = "AIzaSyDEADKEY111111111111111111111111111"
+            k2 = "AIzaSyFORBID2222222222222222222222222222"
+            k3 = "AIzaSyGOODKEY333333333333333333333333333"
+            ring = KeyRing(state_path=state_file, env={"GEMINI_API_KEYS": f"{k1},{k2},{k3}"})
+
+            cfg = Config()
+            cfg.tts.backend = "gemini_live_1"
+            cfg.call.max_seconds = 2.0
+            cfg.call.idle_hangup_s = 2.0
+            cfg.live.key_state_file = str(state_file)
+
+            seen_keys: list[str] = []
+            ws_instances: list[_FakeWs] = []
+
+            def ws_factory(proto, key):
+                seen_keys.append(key)
+                if key == k1:
+                    raise RuntimeError("HTTP 401 UNAUTHENTICATED: API_KEY_INVALID")
+                if key == k2:
+                    ws = _FakeWs([{"error": {"code": 403, "message": "PERMISSION_DENIED: API key not valid"}}])
+                    ws_instances.append(ws)
+                    return ws
+                ws = _FakeWs([{"setupComplete": {}}, {"goAway": {"reason": "done"}}])
+                ws_instances.append(ws)
+                return ws
+
+            audio = FileIO(np.zeros(4000, dtype=np.float32), in_rate=16000, out_rate=LIVE_OUT_RATE)
+            audio.start()
+            sess = GeminiLiveSession(cfg, "gemini_live_1", audio, ws_factory=ws_factory, key_ring=ring)
+            res = sess.run(greeting="Hi")
+            audio.close()
+
+            self.assertTrue(res.setup_ok)
+            self.assertEqual(seen_keys, [k1, k2, k3])
+            self.assertEqual(sess.model, "models/gemini-live-1")
+            # Every setup payload sent across rotations must use the exact same model
+            for ws in ws_instances:
+                setup_msgs = [m for m in ws.sent if "setup" in m]
+                self.assertTrue(setup_msgs)
+                self.assertEqual(setup_msgs[0]["setup"]["model"], "models/gemini-live-1")
+
+            # k1 and k2 persisted as invalid (never raw keys on disk), k3 healthy
+            self.assertTrue(ring.is_invalid("gemini", k1)[0])
+            self.assertTrue(ring.is_invalid("gemini", k2)[0])
+            self.assertFalse(ring.is_invalid("gemini", k3)[0])
+            self.assertEqual(ring.healthy_keys("gemini"), [k3])
+            raw_state = state_file.read_text(encoding="utf-8")
+            self.assertNotIn(k1, raw_state)
+            self.assertNotIn(k2, raw_state)
+
+            # Subsequent call skips k1 and k2 immediately and goes straight to k3
+            seen_keys_2: list[str] = []
+
+            def ws_factory_2(proto, key):
+                seen_keys_2.append(key)
+                return _FakeWs([{"setupComplete": {}}, {"goAway": {"reason": "done"}}])
+
+            audio2 = FileIO(np.zeros(4000, dtype=np.float32), in_rate=16000, out_rate=LIVE_OUT_RATE)
+            audio2.start()
+            sess2 = GeminiLiveSession(cfg, "gemini_live_1", audio2, ws_factory=ws_factory_2, key_ring=ring)
+            res2 = sess2.run(greeting="Hi again")
+            audio2.close()
+            self.assertTrue(res2.setup_ok)
+            self.assertEqual(seen_keys_2, [k3])
+            self.assertEqual(sess2.model, "models/gemini-live-1")
+
+    def test_live_duplex_rotates_on_handshake_close_and_mid_session_auth_error_same_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "key_state.json"
+            k1 = "AIzaSyDUPBAD1111111111111111111111111111"
+            k2 = "AIzaSyDUPBAD2222222222222222222222222222"
+            k3 = "AIzaSyDUPGOOD333333333333333333333333333"
+            ring = KeyRing(state_path=state_file, env={"GEMINI_API_KEYS": f"{k1},{k2},{k3}"})
+
+            cfg = Config()
+            cfg.tts.backend = "gemini_live_duplex_1"
+            cfg.call.max_seconds = 2.0
+            cfg.call.idle_hangup_s = 2.0
+            cfg.live.key_state_file = str(state_file)
+
+            seen_keys: list[str] = []
+            ws_instances: list[_FakeWs] = []
+
+            def ws_factory(proto, key):
+                seen_keys.append(key)
+                if key == k1:
+                    ws = _FakeWs([None], close_reason="1008 API key not valid")
+                elif key == k2:
+                    ws = _FakeWs([
+                        {"event_type": "interaction.created", "interaction_id": "id-1"},
+                        {"event_type": "error", "error": {"code": 401, "message": "API key expired"}},
+                    ])
+                else:
+                    ws = _FakeWs([
+                        {"event_type": "interaction.created", "interaction_id": "id-2"},
+                        {"event_type": "interaction.completed"},
+                    ])
+                ws_instances.append(ws)
+                return ws
+
+            audio = FileIO(np.zeros(4000, dtype=np.float32), in_rate=16000, out_rate=LIVE_OUT_RATE)
+            audio.start()
+            sess = GeminiLiveSession(cfg, "gemini_live_duplex_1", audio, ws_factory=ws_factory, key_ring=ring)
+            res = sess.run(greeting="Hello")
+            audio.close()
+
+            self.assertTrue(res.setup_ok)
+            self.assertEqual(seen_keys, [k1, k2, k3])
+            self.assertEqual(sess.model, "gemini-live-duplex-1")
+            for ws in ws_instances:
+                creates = [m for m in ws.sent if m.get("event_type") == "interaction.create"]
+                self.assertTrue(creates)
+                self.assertEqual(creates[0]["model"], "gemini-live-duplex-1")
+            self.assertTrue(ring.is_invalid("gemini", k1)[0])
+            self.assertTrue(ring.is_invalid("gemini", k2)[0])
+            self.assertFalse(ring.is_invalid("gemini", k3)[0])
+
+    def test_cli_keys_shows_invalid_and_reset_clears_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "key_state.json"
+            k1 = "AIzaSyINVCLI1111111111111111111111111111"
+            k2 = "AIzaSyEXHCLI2222222222222222222222222222"
+            k3 = "AIzaSyOKCLI33333333333333333333333333333"
+
+            prev_env = {
+                "GEMINI_API_KEYS": os.environ.get("GEMINI_API_KEYS"),
+                "GEMINI_API_KEY": os.environ.get("GEMINI_API_KEY"),
+                "PICKUP_KEY_STATE_FILE": os.environ.get("PICKUP_KEY_STATE_FILE"),
+            }
+            os.environ["GEMINI_API_KEYS"] = f"{k1},{k2},{k3}"
+            os.environ["GEMINI_API_KEY"] = k1  # duplicate deduped; prevents ~/.config/pickup/env injection
+            os.environ["PICKUP_KEY_STATE_FILE"] = str(state_file)
+            try:
+                ring = KeyRing(state_path=state_file)
+                ring.mark_invalid("gemini", k1, "API_KEY_INVALID")
+                ring.mark_exhausted("gemini", k2, "429 retry in 25m")
+
+                # Plain text output
+                buf_txt = io.StringIO()
+                with contextlib.redirect_stdout(buf_txt):
+                    rc = cli_main(["keys"])
+                self.assertEqual(rc, 0)
+                txt = buf_txt.getvalue()
+                self.assertIn("invalid — API_KEY_INVALID", txt)
+                self.assertIn("exhausted (reopens in 25m)", txt)
+                self.assertNotIn(k1, txt)
+
+                # JSON output backward-compatible + invalid fields
+                buf_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_json):
+                    rc2 = cli_main(["keys", "--json"])
+                self.assertEqual(rc2, 0)
+                data = json.loads(buf_json.getvalue())
+                gem = next(p for p in data["providers"] if p["id"] == "gemini")
+                self.assertEqual(gem["total"], 3)
+                self.assertEqual(gem["healthy"], 1)
+                self.assertEqual(gem["exhausted"], 1)
+                self.assertEqual(gem["invalid"], 1)
+                self.assertEqual(gem["keys"][0]["status"], "invalid")
+                self.assertTrue(gem["keys"][0]["invalid"])
+                self.assertEqual(gem["keys"][0]["reopens_in"], "")
+                self.assertEqual(gem["keys"][1]["status"], "exhausted")
+                self.assertFalse(gem["keys"][1]["invalid"])
+                self.assertEqual(gem["keys"][2]["status"], "ok")
+                self.assertTrue(gem["keys"][2]["active"])
+
+                # `pickup keys --reset <masked>` clears k1
+                buf_rst = io.StringIO()
+                with contextlib.redirect_stdout(buf_rst):
+                    rc3 = cli_main(["keys", "--reset", mask_key(k1)])
+                self.assertEqual(rc3, 0)
+                self.assertFalse(ring.is_invalid("gemini", k1)[0])
+                self.assertEqual(ring.next_key("gemini"), k1)
+            finally:
+                for k, v in prev_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_chat_llm_and_groq_stt_pooled_key_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "key_state.json"
+            nv1 = "nvapi-BADKEY1111111111111111111111111111"
+            nv2 = "nvapi-GOODKEY222222222222222222222222222"
+            gq1 = "gsk_BADKEY111111111111111111111111111111"
+            gq2 = "gsk_GOODKEY22222222222222222222222222222"
+
+            prev_env = {
+                "NVIDIA_API_KEYS": os.environ.get("NVIDIA_API_KEYS"),
+                "NVIDIA_API_KEY": os.environ.get("NVIDIA_API_KEY"),
+                "GROQ_API_KEYS": os.environ.get("GROQ_API_KEYS"),
+                "GROQ_API_KEY": os.environ.get("GROQ_API_KEY"),
+                "PICKUP_KEY_STATE_FILE": os.environ.get("PICKUP_KEY_STATE_FILE"),
+            }
+            os.environ["NVIDIA_API_KEYS"] = f"{nv1},{nv2}"
+            os.environ["NVIDIA_API_KEY"] = nv1
+            os.environ["GROQ_API_KEYS"] = f"{gq1},{gq2}"
+            os.environ["GROQ_API_KEY"] = gq1
+            os.environ["PICKUP_KEY_STATE_FILE"] = str(state_file)
+            try:
+                cfg = Config()
+                cfg.llm.backend = "nvidia"
+                cfg.live.key_state_file = str(state_file)
+                llm = build_llm(cfg)
+                self.assertIsInstance(llm, ChatLlm)
+                orig_model = llm.model
+                orig_base = llm.base_url
+
+                seen_llm_calls: list[tuple[str, str, str]] = []
+
+                def fake_llm_post(url, headers=None, json=None, timeout=None):
+                    auth = (headers or {}).get("Authorization", "")
+                    seen_llm_calls.append((url, auth, (json or {}).get("model", "")))
+                    resp = mock.MagicMock()
+                    if nv1 in auth:
+                        resp.status_code = 401
+                        resp.text = '{"error": "invalid api key"}'
+                    else:
+                        resp.status_code = 200
+                        resp.text = '{"choices": [{"message": {"content": "hello from nv2"}}]}'
+                        resp.json.return_value = {"choices": [{"message": {"content": "hello from nv2"}}]}
+                    return resp
+
+                with mock.patch("pickup.llm.requests.post", side_effect=fake_llm_post):
+                    out = llm.reply("ping")
+                self.assertEqual(out, "hello from nv2")
+                self.assertEqual(len(seen_llm_calls), 2)
+                self.assertIn(nv1, seen_llm_calls[0][1])
+                self.assertIn(nv2, seen_llm_calls[1][1])
+                # Model and base_url never changed
+                self.assertEqual(seen_llm_calls[0][2], orig_model)
+                self.assertEqual(seen_llm_calls[1][2], orig_model)
+                self.assertEqual(llm.model, orig_model)
+                self.assertEqual(llm.base_url, orig_base)
+
+                # Invalid NVIDIA key persisted and skipped on next call
+                ring = KeyRing(state_path=state_file)
+                self.assertTrue(ring.is_invalid("nvidia", nv1)[0])
+                self.assertEqual(ring.next_key("nvidia"), nv2)
+
+                # GroqStt pooled key rotation on 403 -> rotates to gq2, same model
+                cfg.stt.backend = "groq"
+                stt = build_stt(cfg)
+                self.assertIsInstance(stt, GroqStt)
+                orig_stt_model = stt.model
+                seen_stt_calls: list[tuple[str, str]] = []
+
+                def fake_stt_post(url, headers=None, files=None, data=None, timeout=None):
+                    auth = (headers or {}).get("Authorization", "")
+                    seen_stt_calls.append((auth, (data or {}).get("model", "")))
+                    resp = mock.MagicMock()
+                    if gq1 in auth:
+                        resp.status_code = 403
+                        resp.text = '{"error": {"message": "PERMISSION_DENIED: invalid_api_key"}}'
+                    else:
+                        resp.status_code = 200
+                        resp.text = '{"text": "transcribed ok"}'
+                        resp.json.return_value = {"text": "transcribed ok"}
+                    return resp
+
+                with mock.patch("pickup.stt.requests.post", side_effect=fake_stt_post):
+                    text = stt.transcribe(np.zeros(1600, dtype=np.float32), 16000)
+                self.assertEqual(text, "transcribed ok")
+                self.assertEqual(len(seen_stt_calls), 2)
+                self.assertIn(gq1, seen_stt_calls[0][0])
+                self.assertIn(gq2, seen_stt_calls[1][0])
+                self.assertEqual(seen_stt_calls[0][1], orig_stt_model)
+                self.assertEqual(seen_stt_calls[1][1], orig_stt_model)
+                self.assertTrue(ring.is_invalid("groq", gq1)[0])
+            finally:
+                for k, v in prev_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

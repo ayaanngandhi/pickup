@@ -39,7 +39,7 @@ import requests
 
 from .audio import AudioIO, resample
 from .config import Config
-from .keys import KeyRing, format_reopens_in, is_quota_error, mask_key
+from .keys import KeyRing, classify_key_error, format_reopens_in, mask_key
 
 log = logging.getLogger("pickup.live")
 
@@ -514,11 +514,53 @@ class GeminiLiveSession:
         healthy = self.key_ring.healthy_keys("gemini", extra_env=extra_env)
         if not healthy:
             _, reopen = self.key_ring.earliest_reopen("gemini", extra_env=extra_env)
+            invalid_count = sum(1 for k in all_keys if self.key_ring.is_invalid("gemini", k)[0])
+            if not reopen and invalid_count == len(all_keys):
+                raise LiveError(
+                    f"{self.backend_id} unavailable: all {len(all_keys)} Gemini API key(s) invalid "
+                    "(run `pickup keys --reset all` after fixing keys)"
+                )
             raise LiveError(
                 f"{self.backend_id} unavailable: all {len(all_keys)} Gemini API key(s) exhausted"
                 + (f"; earliest reopens in {reopen}" if reopen else "")
             )
         return healthy
+
+    def _handle_key_error(
+        self,
+        key: str,
+        error: Any,
+        *,
+        status_code: int | None = None,
+        context: str = "",
+    ) -> str:
+        """If ``error`` is a quota or auth/invalid-key error, persist state and return ``'quota'`` or ``'auth'``."""
+        kind = classify_key_error(error, status_code=status_code)
+        if not kind:
+            return ""
+        err_text = str(error or "")
+        ctx = f" {context}" if context else ""
+        if kind == "quota":
+            until = self.key_ring.mark_exhausted("gemini", key, err_text)
+            reopen = format_reopens_in(until - time.time())
+            log.warning(
+                "Gemini Live%s quota error on %s (%s); reopens in %s (model=%s)",
+                ctx,
+                mask_key(key),
+                err_text[:160],
+                reopen,
+                self.model,
+            )
+        else:
+            self.key_ring.mark_invalid("gemini", key, err_text)
+            log.warning(
+                "Gemini Live%s auth/invalid-key error on %s (%s); marked invalid (model=%s)",
+                ctx,
+                mask_key(key),
+                err_text[:160],
+                self.model,
+            )
+        return kind
 
     def run(self, greeting: str = "", task: str | None = None) -> LiveSessionResult:
         return asyncio.run(self._run_async(greeting=greeting, task=task))
@@ -548,6 +590,8 @@ class GeminiLiveSession:
         extra_env = self._extra_key_env()
         self._ensure_keys_available()
         effective_task = (self.task if task is None else (task or "")).strip()
+        initial_model = self.model
+        initial_protocol = self.protocol
 
         result = LiveSessionResult()
         tried_keys: set[str] = set()
@@ -557,11 +601,19 @@ class GeminiLiveSession:
             if key is None:
                 all_keys = self.key_ring.keys_for("gemini", extra_env=extra_env)
                 _, reopen = self.key_ring.earliest_reopen("gemini", extra_env=extra_env)
-                msg = (
-                    f"all {len(all_keys)} Gemini API key(s) exhausted"
-                    + (f"; earliest reopens in {reopen}" if reopen else "")
-                )
-                result.end_reason = "quota_exhausted"
+                invalid_count = sum(1 for k in all_keys if self.key_ring.is_invalid("gemini", k)[0])
+                if not reopen and invalid_count == len(all_keys):
+                    msg = (
+                        f"all {len(all_keys)} Gemini API key(s) invalid "
+                        "(run `pickup keys --reset all` after fixing keys)"
+                    )
+                    result.end_reason = "auth_error"
+                else:
+                    msg = (
+                        f"all {len(all_keys)} Gemini API key(s) exhausted"
+                        + (f"; earliest reopens in {reopen}" if reopen else "")
+                    )
+                    result.end_reason = "quota_exhausted"
                 result.error = msg
                 result.duration_s = time.monotonic() - started
                 log.error("Gemini Live %s: %s", self.backend_id, msg)
@@ -570,23 +622,28 @@ class GeminiLiveSession:
                 return result
 
             tried_keys.add(key)
-            rotated = await self._run_single_key(
+            fail_kind = await self._run_single_key(
                 key,
                 result,
                 started=started,
                 greeting=greeting,
                 effective_task=effective_task,
             )
-            if not rotated:
+            if not fail_kind:
                 result.duration_s = time.monotonic() - started
                 return result
 
+            assert self.model == initial_model and self.protocol == initial_protocol, (
+                f"model must not change on key rotation ({initial_model!r} -> {self.model!r})"
+            )
             next_cand = self.key_ring.next_key("gemini", exclude=tried_keys, extra_env=extra_env)
             if next_cand is not None:
                 log.warning(
-                    "Gemini Live key %s exhausted; rotating to %s",
+                    "Gemini Live key %s failed (%s); rotating to %s (model unchanged: %s)",
                     mask_key(key),
+                    fail_kind,
                     mask_key(next_cand),
+                    self.model,
                 )
 
     async def _run_single_key(
@@ -597,21 +654,14 @@ class GeminiLiveSession:
         started: float,
         greeting: str,
         effective_task: str,
-    ) -> bool:
-        """Run one connection attempt with ``key``. Returns True if caller should rotate to next key."""
+    ) -> str:
+        """Run one connection attempt with ``key``. Returns ``'quota'`` or ``'auth'`` to rotate, or ``''`` to stop."""
         try:
             ws_ctx = await self._open_ws(key)
         except Exception as exc:
-            if is_quota_error(exc):
-                until = self.key_ring.mark_exhausted("gemini", key, str(exc))
-                reopen = format_reopens_in(until - time.time())
-                log.warning(
-                    "Gemini Live connect quota error on %s (%s); reopens in %s",
-                    mask_key(key),
-                    str(exc)[:160],
-                    reopen,
-                )
-                return True
+            kind = self._handle_key_error(key, exc, context="connect")
+            if kind:
+                return kind
             raise
 
         playback = _PlaybackWorker(self.audio)
@@ -675,29 +725,29 @@ class GeminiLiveSession:
             msg = await asyncio.wait_for(ws_ctx.receive_json(), timeout=20.0)
             if msg is None:
                 close_reason = str(getattr(ws_ctx, "last_close_reason", "") or "")
-                if is_quota_error(close_reason):
-                    self.key_ring.mark_exhausted("gemini", key, close_reason)
-                    return True
+                kind = self._handle_key_error(key, close_reason, context="handshake close")
+                if kind:
+                    return kind
                 result.end_reason = "remote_close"
                 result.error = "WebSocket closed before setup completed"
-                return False
+                return ""
             if self.protocol == "interactions":
                 if msg.get("event_type") == "error":
                     err = msg.get("error", {})
                     err_code = err.get("code")
                     err_msg = f"{err_code or 'error'}: {err.get('message', str(err))}"
-                    if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
-                        until = self.key_ring.mark_exhausted("gemini", key, err_msg)
-                        log.warning(
-                            "Gemini Live Duplex setup quota error on %s; reopens in %s",
-                            mask_key(key),
-                            format_reopens_in(until - time.time()),
-                        )
-                        return True
+                    kind = self._handle_key_error(
+                        key,
+                        err_msg,
+                        status_code=err_code if isinstance(err_code, int) else None,
+                        context="duplex setup",
+                    )
+                    if kind:
+                        return kind
                     result.end_reason = "error"
                     result.error = err_msg
                     log.error("Gemini Live Duplex setup error: %s", result.error)
-                    return False
+                    return ""
                 if msg.get("event_type") != "interaction.created":
                     log.warning("Unexpected first duplex event: %s", msg.get("event_type"))
                 result.setup_ok = True
@@ -711,18 +761,18 @@ class GeminiLiveSession:
                         if isinstance(err, dict)
                         else str(err)
                     )
-                    if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
-                        until = self.key_ring.mark_exhausted("gemini", key, err_msg)
-                        log.warning(
-                            "Gemini Live Bidi setup quota error on %s; reopens in %s",
-                            mask_key(key),
-                            format_reopens_in(until - time.time()),
-                        )
-                        return True
+                    kind = self._handle_key_error(
+                        key,
+                        err_msg,
+                        status_code=err_code if isinstance(err_code, int) else None,
+                        context="bidi setup",
+                    )
+                    if kind:
+                        return kind
                     result.end_reason = "error"
                     result.error = err_msg
                     log.error("Gemini Live Bidi setup error: %s", result.error)
-                    return False
+                    return ""
                 if "setupComplete" not in msg:
                     log.warning("Unexpected first bidi message: %s", list(msg.keys()))
                 result.setup_ok = True
@@ -926,6 +976,12 @@ class GeminiLiveSession:
                         if end_call_requested_at[0] is not None:
                             turn_done_after_end_call[0] = True
                             break
+                        close_reason = str(getattr(ws_ctx, "last_close_reason", "") or "")
+                        kind = self._handle_key_error(key, close_reason, context="mid-session close")
+                        if kind:
+                            rotate_reason[0] = kind
+                            stop_evt.set()
+                            break
                         if result.end_reason == "unknown":
                             result.end_reason = "remote_close"
                         stop_evt.set()
@@ -937,9 +993,14 @@ class GeminiLiveSession:
                             err = data.get("error", {})
                             err_code = err.get("code")
                             err_msg = f"{err_code or 'error'}: {err.get('message', str(err))}"
-                            if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
-                                self.key_ring.mark_exhausted("gemini", key, err_msg)
-                                rotate_reason[0] = err_msg
+                            kind = self._handle_key_error(
+                                key,
+                                err_msg,
+                                status_code=err_code if isinstance(err_code, int) else None,
+                                context="duplex",
+                            )
+                            if kind:
+                                rotate_reason[0] = kind
                                 stop_evt.set()
                                 break
                             result.end_reason = "error"
@@ -1033,9 +1094,14 @@ class GeminiLiveSession:
                                 if isinstance(err, dict)
                                 else str(err)
                             )
-                            if is_quota_error(err_msg, status_code=err_code if isinstance(err_code, int) else None):
-                                self.key_ring.mark_exhausted("gemini", key, err_msg)
-                                rotate_reason[0] = err_msg
+                            kind = self._handle_key_error(
+                                key,
+                                err_msg,
+                                status_code=err_code if isinstance(err_code, int) else None,
+                                context="bidi",
+                            )
+                            if kind:
+                                rotate_reason[0] = kind
                                 stop_evt.set()
                                 break
                             result.end_reason = "error"
@@ -1224,7 +1290,7 @@ class GeminiLiveSession:
                 await ws_ctx.close()
             except Exception:
                 pass
-        return bool(rotate_reason[0]) and not end_claimed[0]
+        return rotate_reason[0] if (rotate_reason[0] and not end_claimed[0]) else ""
 
 
 def _put_drop_oldest(q: asyncio.Queue, item: Any) -> None:

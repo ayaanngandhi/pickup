@@ -490,7 +490,7 @@ def format_menu_label(spec: TtsBackendSpec, available: bool, reason: str) -> str
         return spec.label
     if spec.requires_env and "needs " in reason:
         return f"{spec.label} (needs key)"
-    if "exhausted" in reason:
+    if "exhausted" in reason or "invalid" in reason:
         return f"{spec.label} ({reason})"
     if not spec.wired:
         return f"{spec.label} (not wired yet)"

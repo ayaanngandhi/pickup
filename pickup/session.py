@@ -90,23 +90,47 @@ def build_stt(cfg: Config, *, scripted: list[str] | None = None) -> Stt:
         return ScriptedStt(scripted or [])
     if cfg.stt.backend == "groq":
         import os
-        return GroqStt(os.environ.get(cfg.stt.api_key_env, ""), cfg.stt.model,
+        from .keys import KeyRing, provider_for_env
+
+        api_key_env = (cfg.stt.api_key_env or "GROQ_API_KEY").strip()
+        ring = KeyRing(cfg.live.key_state_file or None)
+        provider = provider_for_env(api_key_env) or "groq"
+        if ring.has_pool(provider, extra_env=api_key_env):
+            key = ring.next_key(provider, extra_env=api_key_env) or ""
+            return GroqStt(key, cfg.stt.model, cfg.stt.language, cfg.stt.prompt,
+                           key_ring=ring, key_provider=provider, api_key_env=api_key_env)
+        return GroqStt(os.environ.get(api_key_env, ""), cfg.stt.model,
                        cfg.stt.language, cfg.stt.prompt)
     raise ValueError(f"unknown stt backend: {cfg.stt.backend!r}")
 
 
 def build_llm(cfg: Config) -> Llm:
     import os
+    from .keys import KeyRing, provider_for_env
+
     backend = cfg.llm.backend
     if backend == "echo":
         return EchoLlm()
     if backend == "openai_compat":
         api_key_env = (cfg.llm.api_key_env or "").strip()
-        return ChatLlm(cfg.llm.base_url, os.environ.get(api_key_env, "") if api_key_env else "",
+        key_ring = None
+        key_provider = ""
+        api_key = ""
+        if api_key_env:
+            ring = KeyRing(cfg.live.key_state_file or None)
+            prov = provider_for_env(api_key_env)
+            if ring.has_pool(prov, extra_env=api_key_env):
+                key_ring = ring
+                key_provider = prov
+                api_key = ring.next_key(prov, extra_env=api_key_env) or ""
+            else:
+                api_key = os.environ.get(api_key_env, "")
+        return ChatLlm(cfg.llm.base_url, api_key,
                        cfg.llm.model, cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
                        headers=cfg.llm.headers, session_id=cfg.llm.session_id,
                        model_options=cfg.llm.model_options, extra_body=cfg.llm.extra_body,
-                       allow_empty_key=(not api_key_env))
+                       allow_empty_key=(not api_key_env),
+                       key_ring=key_ring, key_provider=key_provider, api_key_env=api_key_env)
     if backend == "nvidia":
         base_url = cfg.llm.base_url if "nvidia.com" in (cfg.llm.base_url or "") else NVIDIA_DEFAULT_BASE_URL
         model = cfg.llm.model if (cfg.llm.model or "").startswith("nvidia/") else NVIDIA_DEFAULT_MODEL
@@ -115,6 +139,15 @@ def build_llm(cfg: Config) -> Llm:
             api_key_env = NVIDIA_DEFAULT_API_KEY_ENV
         extra_body = dict(cfg.llm.extra_body or {})
         extra_body.setdefault("chat_template_kwargs", {"enable_thinking": False})
+        ring = KeyRing(cfg.live.key_state_file or None)
+        prov = provider_for_env(api_key_env) or "nvidia"
+        if ring.has_pool(prov, extra_env=api_key_env):
+            api_key = ring.next_key(prov, extra_env=api_key_env) or ""
+            return ChatLlm(base_url, api_key, model,
+                           cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
+                           headers=cfg.llm.headers, session_id="",
+                           model_options={}, extra_body=extra_body,
+                           key_ring=ring, key_provider=prov, api_key_env=api_key_env)
         return ChatLlm(base_url, os.environ.get(api_key_env, ""), model,
                        cfg.llm.system, cfg.llm.temperature, cfg.llm.max_history,
                        headers=cfg.llm.headers, session_id="",

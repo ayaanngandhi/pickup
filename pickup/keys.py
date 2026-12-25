@@ -91,6 +91,29 @@ _QUOTA_TOKENS = (
     "rpd",
     "rpm",
 )
+_AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
+_AUTH_KEY_TOKENS = (
+    "api_key_invalid",
+    "api key not valid",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key expired",
+    "api_key_expired",
+    "api key has expired",
+    "api key revoked",
+    "key is invalid",
+    "key has expired",
+    "unauthenticated",
+    "permission_denied",
+    "permission denied",
+    "unauthorized",
+    "authentication failed",
+    "invalid authentication",
+    "invalid x-api-key",
+    "invalid x-goog-api-key",
+)
+_KEY_CONTEXT_TOKENS = ("api key", "api_key", "apikey", "auth", "token", "credential")
 
 
 def mask_key(key: str) -> str:
@@ -132,6 +155,79 @@ def is_quota_error(error: Any, status_code: int | None = None) -> bool:
             return True
     text = str(error or "").lower()
     return any(tok in text for tok in _QUOTA_TOKENS)
+
+
+def is_auth_key_error(error: Any, status_code: int | None = None) -> bool:
+    """Return True if an exception, status code, or error string indicates an invalid/unauthorized API key."""
+    if status_code in (401, 403):
+        return True
+    for attr in ("status", "status_code", "code"):
+        val = getattr(error, attr, None)
+        if val in (
+            401,
+            403,
+            7,   # gRPC PERMISSION_DENIED
+            16,  # gRPC UNAUTHENTICATED
+            "401",
+            "403",
+            "UNAUTHENTICATED",
+            "PERMISSION_DENIED",
+            "API_KEY_INVALID",
+            "invalid_api_key",
+        ):
+            return True
+    text = str(error or "").lower()
+    if not text:
+        return False
+    if any(tok in text for tok in _AUTH_KEY_TOKENS):
+        return True
+    if _AUTH_STATUS_RE.search(text):
+        return True
+    if "invalid_argument" in text and any(ctx in text for ctx in _KEY_CONTEXT_TOKENS):
+        return True
+    return False
+
+
+def classify_key_error(error: Any, status_code: int | None = None) -> str | None:
+    """Classify a provider error into ``"quota"``, ``"auth"``, or ``None``."""
+    if status_code in (401, 403):
+        return "auth"
+    if status_code == 429:
+        return "quota"
+    if is_quota_error(error, status_code=status_code):
+        return "quota"
+    if is_auth_key_error(error, status_code=status_code):
+        return "auth"
+    return None
+
+
+def provider_for_env(env_name: str, *, specs: dict[str, ProviderKeySpec] | None = None) -> str:
+    """Map an API key env var name (e.g. ``GROQ_API_KEY``) to its KeyRing provider id."""
+    name = (env_name or "").strip()
+    if not name:
+        return ""
+    table = specs if specs is not None else PROVIDER_KEY_SPECS
+    for pid, spec in table.items():
+        if name in (spec.list_env, spec.single_env):
+            return pid
+    derived = name
+    for suffix in ("_API_KEYS", "_API_KEY", "_KEYS", "_KEY"):
+        if derived.endswith(suffix) and len(derived) > len(suffix):
+            derived = derived[: -len(suffix)]
+            break
+    return derived.lower()
+
+
+def list_env_for(env_name: str) -> str:
+    """Return the plural ``*_KEYS`` env var name corresponding to a single-key env var."""
+    name = (env_name or "").strip()
+    if not name:
+        return ""
+    if name.endswith("_KEYS"):
+        return name
+    if name.endswith("_KEY"):
+        return f"{name}S"
+    return f"{name}_KEYS"
 
 
 def next_pacific_midnight_ts(now: float | None = None) -> float:
@@ -269,18 +365,70 @@ class KeyRing:
         if spec is not None:
             _add_many(parse_key_list(self._getenv(spec.list_env)))
             _add_many(parse_key_list(self._getenv(spec.single_env)))
-        if extra_env and (spec is None or extra_env not in (spec.list_env, spec.single_env)):
-            _add_many(parse_key_list(self._getenv(extra_env)))
+        if extra_env:
+            extra_list = list_env_for(extra_env)
+            known = (spec.list_env, spec.single_env) if spec is not None else ()
+            if extra_list and extra_list not in known:
+                _add_many(parse_key_list(self._getenv(extra_list)))
+            if extra_env not in known:
+                _add_many(parse_key_list(self._getenv(extra_env)))
         return keys
+
+    def has_pool(self, provider: str, *, extra_env: str = "") -> bool:
+        """Return True if a ``*_KEYS`` list env is set or more than one key is configured."""
+        spec = self.specs.get(provider)
+        if spec is not None and self._getenv(spec.list_env).strip():
+            return True
+        if extra_env:
+            extra_list = list_env_for(extra_env)
+            if extra_list and self._getenv(extra_list).strip():
+                return True
+        return len(self.keys_for(provider, extra_env=extra_env)) > 1
 
     def _state_id(self, provider: str, key: str) -> str:
         return f"{provider}:{key_fingerprint(key)}"
+
+    def is_invalid(self, provider: str, key: str) -> tuple[bool, str, float | None]:
+        state = self._load_state()
+        entry = state.get("keys", {}).get(self._state_id(provider, key))
+        if not isinstance(entry, dict):
+            return False, "", None
+        if entry.get("invalid") is True:
+            marked = entry.get("marked_at", entry.get("updated_at"))
+            try:
+                marked_f = float(marked) if marked is not None else None
+            except (TypeError, ValueError):
+                marked_f = None
+            return True, str(entry.get("reason") or ""), marked_f
+        return False, "", None
+
+    def mark_invalid(
+        self,
+        provider: str,
+        key: str,
+        reason: str = "",
+        *,
+        now: float | None = None,
+    ) -> None:
+        now_ts = time.time() if now is None else float(now)
+        state = self._load_state()
+        state.setdefault("keys", {})[self._state_id(provider, key)] = {
+            "provider": provider,
+            "masked": mask_key(key),
+            "invalid": True,
+            "reason": str(reason or "invalid key")[:240],
+            "marked_at": round(now_ts, 3),
+            "updated_at": round(now_ts, 3),
+        }
+        self._save_state(state)
 
     def is_exhausted(self, provider: str, key: str, *, now: float | None = None) -> tuple[bool, float | None, str]:
         now_ts = time.time() if now is None else float(now)
         state = self._load_state()
         entry = state.get("keys", {}).get(self._state_id(provider, key))
         if not isinstance(entry, dict):
+            return False, None, ""
+        if entry.get("invalid") is True:
             return False, None, ""
         until = entry.get("exhausted_until")
         if until is None:
@@ -308,6 +456,7 @@ class KeyRing:
         state.setdefault("keys", {})[self._state_id(provider, key)] = {
             "provider": provider,
             "masked": mask_key(key),
+            "invalid": False,
             "exhausted_until": round(until, 3),
             "reason": str(reason or "quota exhausted")[:240],
             "updated_at": round(now_ts, 3),
@@ -323,10 +472,42 @@ class KeyRing:
             keys_map.pop(sid, None)
             self._save_state(state)
 
+    def reset_key(self, target: str, *, provider: str | None = None) -> int:
+        """Clear persisted invalid/exhausted state matching ``target`` (``all``, masked key, fingerprint, or raw key)."""
+        tok = (target or "").strip()
+        if not tok:
+            return 0
+        state = self._load_state()
+        keys_map = state.get("keys", {})
+        if not keys_map:
+            return 0
+        tok_fp = key_fingerprint(tok)
+        to_remove: list[str] = []
+        for sid, entry in keys_map.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_prov = str(entry.get("provider") or sid.split(":", 1)[0])
+            if provider and entry_prov != provider:
+                continue
+            fp = sid.split(":", 1)[1] if ":" in sid else sid
+            masked = str(entry.get("masked") or "")
+            if tok.lower() == "all":
+                to_remove.append(sid)
+            elif tok in (sid, fp, masked) or tok_fp == fp or (len(tok) >= 4 and (fp.startswith(tok) or tok in masked)):
+                to_remove.append(sid)
+        for sid in to_remove:
+            keys_map.pop(sid, None)
+        if to_remove:
+            self._save_state(state)
+        return len(to_remove)
+
     def healthy_keys(self, provider: str, *, now: float | None = None, extra_env: str = "") -> list[str]:
         now_ts = time.time() if now is None else float(now)
         out: list[str] = []
         for k in self.keys_for(provider, extra_env=extra_env):
+            invalid, _, _ = self.is_invalid(provider, k)
+            if invalid:
+                continue
             exhausted, _, _ = self.is_exhausted(provider, k, now=now_ts)
             if not exhausted:
                 out.append(k)
@@ -383,6 +564,9 @@ class KeyRing:
         _, reopens_in = self.earliest_reopen(provider, now=now, extra_env=extra_env)
         if reopens_in:
             return False, f"all keys exhausted · reopens in {reopens_in}"
+        invalid_count = sum(1 for k in all_keys if self.is_invalid(provider, k)[0])
+        if invalid_count == len(all_keys):
+            return False, "all keys invalid"
         return False, "all keys exhausted"
 
     def status(
@@ -409,8 +593,24 @@ class KeyRing:
             first_healthy_marked = False
             healthy_count = 0
             exhausted_count = 0
+            invalid_count = 0
 
             for k in raw_keys:
+                invalid, inv_reason, marked_at = self.is_invalid(pid, k)
+                if invalid:
+                    invalid_count += 1
+                    key_rows.append({
+                        "masked": mask_key(k),
+                        "fingerprint": key_fingerprint(k),
+                        "status": "invalid",
+                        "invalid": True,
+                        "active": False,
+                        "exhausted_until": None,
+                        "reopens_in": "",
+                        "reason": inv_reason,
+                        "marked_at": marked_at,
+                    })
+                    continue
                 exhausted, until, reason = self.is_exhausted(pid, k, now=now_ts)
                 if exhausted and until is not None:
                     exhausted_count += 1
@@ -418,6 +618,7 @@ class KeyRing:
                         "masked": mask_key(k),
                         "fingerprint": key_fingerprint(k),
                         "status": "exhausted",
+                        "invalid": False,
                         "active": False,
                         "exhausted_until": until,
                         "reopens_in": format_reopens_in(until - now_ts),
@@ -431,6 +632,7 @@ class KeyRing:
                         "masked": mask_key(k),
                         "fingerprint": key_fingerprint(k),
                         "status": "ok",
+                        "invalid": False,
                         "active": is_active,
                         "exhausted_until": None,
                         "reopens_in": "",
@@ -445,6 +647,7 @@ class KeyRing:
                 "total": len(raw_keys),
                 "healthy": healthy_count,
                 "exhausted": exhausted_count,
+                "invalid": invalid_count,
                 "keys": key_rows,
             })
 

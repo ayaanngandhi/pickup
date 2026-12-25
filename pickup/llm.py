@@ -2,12 +2,17 @@
 conversation memory. Plus an EchoLlM stub for tests."""
 from __future__ import annotations
 
+import logging
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
 import requests
+
+from .keys import KeyRing, classify_key_error, mask_key, provider_for_env
+
+log = logging.getLogger("pickup.llm")
 
 
 class LlmError(RuntimeError):
@@ -95,19 +100,14 @@ def active_brain_id(cfg_llm: Any) -> str:
 
 
 def brain_availability(spec: BrainSpec) -> tuple[bool, str]:
-    if spec.api_key_env == "GEMINI_API_KEY":
-        from .keys import KeyRing
-        avail, reason = KeyRing().availability("gemini")
+    if spec.api_key_env:
+        provider = provider_for_env(spec.api_key_env)
+        avail, reason = KeyRing().availability(provider, extra_env=spec.api_key_env)
         if not spec.wired:
             return False, (f"{reason} / not wired yet" if not avail else "not wired yet")
         return avail, reason
-    has_key = bool(os.environ.get(spec.api_key_env, "").strip())
     if not spec.wired:
-        if not has_key:
-            return False, f"needs {spec.api_key_env} / not wired yet"
         return False, "not wired yet"
-    if not has_key:
-        return False, f"needs {spec.api_key_env}"
     return True, "ready"
 
 
@@ -124,11 +124,20 @@ class ChatLlm(Llm):
                  temperature: float = 0.4, max_history: int = 16, timeout: float = 60.0,
                  headers: dict[str, str] | None = None, session_id: str = "",
                  model_options: dict | None = None, extra_body: dict | None = None,
-                 allow_empty_key: bool = False):
-        if not api_key and not allow_empty_key:
+                 allow_empty_key: bool = False,
+                 key_ring: KeyRing | None = None,
+                 key_provider: str = "",
+                 api_key_env: str = ""):
+        self.key_ring = key_ring
+        self.api_key_env = (api_key_env or "").strip()
+        self.key_provider = (key_provider or provider_for_env(self.api_key_env)).strip() if key_ring is not None else ""
+        resolved_key = api_key
+        if not resolved_key and self.key_ring is not None and self.key_provider:
+            resolved_key = self.key_ring.next_key(self.key_provider, extra_env=self.api_key_env) or ""
+        if not resolved_key and not allow_empty_key:
             raise LlmError("missing LLM API key (set the env var named by llm.api_key_env)")
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
+        self.api_key = resolved_key
         self.model = model
         self.system = system
         self.temperature = temperature
@@ -172,13 +181,60 @@ class ChatLlm(Llm):
             payload["model_options"] = self.model_options
         if self.extra_body:
             payload.update(self.extra_body)
-        try:
-            r = requests.post(self._url(), headers=self._headers(),
-                              json=payload, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise LlmError(f"llm request failed: {exc}") from exc
-        if r.status_code != 200:
-            raise LlmError(f"llm {r.status_code}: {r.text[:300]}")
+
+        initial_model = self.model
+        initial_base_url = self.base_url
+        tried_keys: set[str] = set()
+
+        while True:
+            if self.key_ring is not None and self.key_provider:
+                if (
+                    not self.api_key
+                    or self.api_key in tried_keys
+                    or self.key_ring.is_invalid(self.key_provider, self.api_key)[0]
+                    or self.key_ring.is_exhausted(self.key_provider, self.api_key)[0]
+                ):
+                    next_k = self.key_ring.next_key(
+                        self.key_provider, exclude=tried_keys, extra_env=self.api_key_env
+                    )
+                    if next_k is None:
+                        raise LlmError(f"no healthy API keys available for {self.key_provider}")
+                    self.api_key = next_k
+                tried_keys.add(self.api_key)
+
+            try:
+                r = requests.post(self._url(), headers=self._headers(),
+                                  json=payload, timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise LlmError(f"llm request failed: {exc}") from exc
+
+            if r.status_code != 200:
+                err_msg = f"llm {r.status_code}: {r.text[:300]}"
+                if self.key_ring is not None and self.key_provider:
+                    kind = classify_key_error(r.text, status_code=r.status_code)
+                    if kind == "quota":
+                        self.key_ring.mark_exhausted(self.key_provider, self.api_key, err_msg)
+                    elif kind == "auth":
+                        self.key_ring.mark_invalid(self.key_provider, self.api_key, err_msg)
+                    if kind:
+                        next_k = self.key_ring.next_key(
+                            self.key_provider, exclude=tried_keys, extra_env=self.api_key_env
+                        )
+                        if next_k is not None:
+                            assert self.model == initial_model and self.base_url == initial_base_url
+                            log.warning(
+                                "LLM (%s) key %s failed (%s); rotating to %s (model unchanged: %s)",
+                                self.key_provider,
+                                mask_key(self.api_key),
+                                kind,
+                                mask_key(next_k),
+                                self.model,
+                            )
+                            self.api_key = next_k
+                            continue
+                raise LlmError(err_msg)
+            break
+
         try:
             content = r.json()["choices"][0]["message"]["content"]
         except (KeyError, IndexError, ValueError, TypeError) as exc:

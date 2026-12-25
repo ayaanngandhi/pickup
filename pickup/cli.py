@@ -179,7 +179,7 @@ def _cmd_brains(args) -> int:
             menu_label = spec.label
         elif "needs " in reason:
             menu_label = f"{spec.label} (needs key)"
-        elif "exhausted" in reason:
+        elif "exhausted" in reason or "invalid" in reason:
             menu_label = f"{spec.label} ({reason})"
         else:
             menu_label = f"{spec.label} (not wired yet)"
@@ -419,6 +419,18 @@ def _cmd_keys(args) -> int:
 
     cfg = load_config(args.config)
     ring = KeyRing(state_path=cfg.live.key_state_file or None)
+    if getattr(args, "reset", None):
+        cleared = ring.reset_key(args.reset, provider=args.provider)
+        data = ring.status(provider=args.provider)
+        if args.json:
+            print(json.dumps({"reset": args.reset, "cleared": cleared, **data}, indent=2))
+            return 0
+        if cleared:
+            print(f"cleared {cleared} key state entry(s)")
+        else:
+            print(f"no matching key state found for {args.reset!r}")
+        return 0
+
     data = ring.status(provider=args.provider)
     if args.json:
         print(json.dumps(data, indent=2))
@@ -431,8 +443,11 @@ def _cmd_keys(args) -> int:
             continue
         for k in prov["keys"]:
             mark = "*" if k["active"] else " "
-            if k["status"] == "exhausted":
-                print(f" {mark} {k['masked']}  exhausted · reopens in {k['reopens_in']}")
+            if k["status"] == "invalid":
+                reason = k.get("reason") or "invalid key"
+                print(f" {mark} {k['masked']}  invalid — {reason}")
+            elif k["status"] == "exhausted":
+                print(f" {mark} {k['masked']}  exhausted (reopens in {k['reopens_in']})")
             else:
                 print(f" {mark} {k['masked']}  ok")
     return 0
@@ -510,9 +525,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("id", help="brain id: gemini_live_1 | gemini_live_duplex_1 | hermes | nvidia")
     b.set_defaults(fn=_cmd_brain)
 
-    ks = sub.add_parser("keys", help="show API key pools and quota exhaustion state by provider")
+    ks = sub.add_parser("keys", help="show API key pools and quota/invalid state by provider")
     ks.add_argument("--json", action="store_true", help="emit JSON (used by Pickup.app)")
     ks.add_argument("--provider", default=None, help="filter to one provider id (e.g. gemini)")
+    ks.add_argument("--reset", metavar="KEY", default=None, help="clear invalid/exhausted state for a key (masked, fingerprint, raw key, or 'all')")
     ks.set_defaults(fn=_cmd_keys)
 
     t = sub.add_parser("selftest", help="offline end-to-end loop (or --tts <backend> / --live)")
