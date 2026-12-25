@@ -40,8 +40,16 @@ max_history = 16
 
 [tts]
 backend = "edge"                   # edge | silent
-voice = "en-IN-NeerjaNeural"       # hi-IN-SwaraNeural for Hindi
+voice = "en-IN-PrabhatNeural"      # English male voice
+voice_hi = "hi-IN-MadhurNeural"    # Hindi male voice (used when reply contains Devanagari)
 rate = "+0%"
+
+[live]
+voice = "Charon"                   # male voice for gemini-live-1 (BidiGenerateContent)
+duplex_voice = "Puck"              # male voice for gemini-live-duplex-1 (Interactions Live)
+
+[calllog]
+dir = ""                           # empty = auto (NAS share pickup-calls/, fallback to ~/Library/Logs/pickup/calls)
 
 [call]
 greeting = "Hello, this is Toby, an AI assistant calling on behalf of Ayaan."

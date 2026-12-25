@@ -124,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var env: [String: String] = [:]
                     if let s = q("system"), !s.isEmpty { env["PICKUP_LLM_SYSTEM"] = s }
                     if let g = q("greeting"), !g.isEmpty { env["PICKUP_CALL_GREETING"] = g }
+                    if let tf = q("task_file"), !tf.isEmpty { env["PICKUP_CALL_TASK_FILE"] = tf }
+                    if let t = q("task"), !t.isEmpty { env["PICKUP_CALL_TASK"] = t }
+                    if let sess = q("session"), !sess.isEmpty { env["PICKUP_CALL_SESSION"] = sess }
                     runPickup(["call", num], env: env)
                 }
             case "watch":

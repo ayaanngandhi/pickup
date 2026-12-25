@@ -294,6 +294,8 @@ def _cmd_selftest(args) -> int:
     if audio.spoken.size and args.out:
         write_wav(args.out, audio.spoken, cfg.audio.out_rate)
         print(f"bot audio -> {args.out} ({audio.spoken.size / cfg.audio.out_rate:.1f}s)")
+    if res.log_dir:
+        print(f"call log -> {res.log_dir}")
     return 0 if res.turns else 1
 
 
@@ -369,22 +371,84 @@ def _cmd_record(args) -> int:
 
 
 def _cmd_call(args) -> int:
-    from .session import CallSession
+    import os
+    from .session import CallSession, resolve_task_text
+
     cfg = load_config(args.config)
     if args.max:
         cfg.call.max_seconds = args.max
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
+
+    task_text = ""
+    if args.task:
+        task_text = args.task.strip()
+    elif args.task_file:
+        task_text = resolve_task_text(task_file=args.task_file)
+    else:
+        task_text = resolve_task_text(cfg.call.task, cfg.call.task_file)
+
+    session_id = (args.session or cfg.call.session or "").strip()
+
     session = CallSession(cfg)
     if args.manual:
         from .telephony import MacDialer
         session.dialer = MacDialer(manual=True)
-    greeting = args.greeting if args.greeting is not None else cfg.call.greeting
+
     if args.no_greeting:
         greeting = ""
-    res = session.run(number=args.number, greeting=greeting)
+    elif args.greeting is not None:
+        greeting = args.greeting
+    elif task_text and "PICKUP_CALL_GREETING" not in os.environ:
+        greeting = ""
+    else:
+        greeting = cfg.call.greeting
+
+    res = session.run(number=args.number, greeting=greeting, task=task_text, session_id=session_id)
     print(f"call ended: {res.end_reason} after {res.duration_s:.1f}s, {len(res.turns)} turns")
     for t in res.turns:
         print(f"  caller: {t.caller}\n     bot: {t.bot}")
+    if res.log_dir:
+        print(f"call log -> {res.log_dir}")
+    return 0
+
+
+def _cmd_calls(args) -> int:
+    from .calllog import list_call_logs
+
+    cfg = load_config(args.config)
+    rows = list_call_logs(cfg, limit=args.limit)
+    if args.json:
+        print(json.dumps({"calls": rows}, indent=2))
+        return 0
+    if not rows:
+        print("no call logs found")
+        return 0
+    for r in rows:
+        num = r["number"] or "-"
+        print(
+            f"{r['name']}  [{r['storage']:<10}]  {num:<15} "
+            f"{r['duration_s']:5.1f}s  turns={r['turn_count']}  {r['end_reason']:<13}  {r['path']}"
+        )
+    return 0
+
+
+def _cmd_sync_calls(args) -> int:
+    from .calllog import sync_local_calls_to_nas
+
+    cfg = load_config(args.config)
+    res = sync_local_calls_to_nas(cfg)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print(f"sync-calls failed: {res.get('error') or res.get('errors')}", file=sys.stderr)
+        return 1
+    print(
+        f"sync-calls -> {res.get('target')}: "
+        f"copied={len(res.get('copied', []))} skipped={len(res.get('skipped', []))}"
+    )
+    for name in res.get("copied", []):
+        print(f"  copied: {name}")
     return 0
 
 
@@ -451,10 +515,22 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("call", help="place a real call and run the conversation")
     c.add_argument("number", help="E.164 number, e.g. +919876543210")
     c.add_argument("--greeting", default=None)
+    c.add_argument("--task", default=None, help="inline task briefing for the call")
+    c.add_argument("--task-file", default=None, help="path to task briefing markdown/text file")
+    c.add_argument("--session", default=None, help="initiating Hermes session id for ask_toby")
     c.add_argument("--max", type=float, default=None, help="max call seconds")
     c.add_argument("--manual", action="store_true", help="confirm the macOS call banner by hand")
     c.add_argument("--no-greeting", action="store_true")
     c.set_defaults(fn=_cmd_call)
+
+    cl = sub.add_parser("calls", help="list recent call log folders")
+    cl.add_argument("--json", action="store_true", help="emit JSON")
+    cl.add_argument("--limit", type=int, default=20, help="max call folders to show")
+    cl.set_defaults(fn=_cmd_calls)
+
+    sc = sub.add_parser("sync-calls", help="copy local fallback call logs to NAS when available")
+    sc.add_argument("--json", action="store_true", help="emit JSON")
+    sc.set_defaults(fn=_cmd_sync_calls)
 
     args = p.parse_args(argv)
     return int(args.fn(args))

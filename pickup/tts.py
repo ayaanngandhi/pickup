@@ -63,8 +63,8 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
         id="edge",
         label="Edge TTS",
         kind="tts",
-        default_voice="en-IN-NeerjaNeural",
-        default_voice_hi="hi-IN-SwaraNeural",
+        default_voice="en-IN-PrabhatNeural",
+        default_voice_hi="hi-IN-MadhurNeural",
         requires_worker=False,
         wired=True,
         notes="Microsoft cloud neural TTS (current default).",
@@ -113,7 +113,7 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
         id="gemini_live_1",
         label="Gemini Live 1",
         kind="live",
-        default_voice="Aoede",
+        default_voice="Charon",
         requires_env="GEMINI_API_KEY",
         wired=True,
         notes="Google Gemini Live API (BidiGenerateContent S2S, models/gemini-live-1).",
@@ -122,7 +122,7 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
         id="gemini_live_duplex_1",
         label="Gemini Live Duplex 1",
         kind="live",
-        default_voice="Fola",
+        default_voice="Puck",
         requires_env="GEMINI_API_KEY",
         wired=True,
         notes="Google Live Interactions API full-duplex S2S (gemini-live-duplex-1).",
@@ -131,7 +131,7 @@ TTS_SPECS: dict[str, TtsBackendSpec] = {
 
 
 class EdgeTts(Tts):
-    def __init__(self, voice: str = "en-IN-NeerjaNeural", rate: str = "+0%",
+    def __init__(self, voice: str = "en-IN-PrabhatNeural", rate: str = "+0%",
                  out_rate: int = 24000, timeout: float = 30.0, voice_hi: str = ""):
         self.voice = voice
         self.voice_hi = voice_hi

@@ -76,6 +76,7 @@ class TestPipeline(unittest.TestCase):
         c.call.listen_timeout_s = 2.0
         c.call.max_seconds = 60
         c.vad.silence_s = 0.6
+        c.calllog.enabled = False
         return c
 
     def test_two_turns_then_idle(self):
@@ -293,10 +294,12 @@ class TestTtsRegistryAndCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
+            calllog_dir = Path(tmp) / "calllogs"
             cfg_path.write_text(
-                '[tts]\nbackend = "edge"\nvoice = "en-IN-NeerjaNeural"\n'
+                '[tts]\nbackend = "edge"\nvoice = "en-IN-PrabhatNeural"\n'
                 'worker_python = "/nonexistent/python"\n\n'
-                '[llm]\nbackend = "openai_compat"\nmodel = "ayaan"\n'
+                '[llm]\nbackend = "openai_compat"\nmodel = "ayaan"\n\n'
+                f'[calllog]\ndir = "{calllog_dir}"\n'
             )
             # pickup voices --json
             buf = io.StringIO()
@@ -339,6 +342,8 @@ class TestTtsRegistryAndCli(unittest.TestCase):
                 rc = main(["--config", str(cfg_path), "selftest", "--out", str(out_wav)])
             self.assertEqual(rc, 0)
             self.assertTrue(out_wav.exists())
+            self.assertIn("call log ->", buf.getvalue())
+            self.assertEqual(len(list(calllog_dir.iterdir())), 1)
 
             # pickup selftest --tts kokoro skips gracefully when worker missing
             buf = io.StringIO()
@@ -438,6 +443,7 @@ class TestGeminiLive(unittest.TestCase):
         cfg.call.max_seconds = 5.0
         cfg.call.idle_hangup_s = 5.0
         cfg.live.phone_poll_s = 0.05
+        cfg.calllog.enabled = False
 
         audio = FileIO(tone(0.5), in_rate=SR, out_rate=LIVE_OUT_RATE)
         dialer = MockDialer()
@@ -510,6 +516,7 @@ class TestGeminiLive(unittest.TestCase):
         cfg.llm.backend = "gemini_live_1"
         cfg.call.max_seconds = 5.0
         cfg.call.idle_hangup_s = 5.0
+        cfg.calllog.enabled = False
 
         audio = FileIO(tone(0.3), in_rate=SR, out_rate=LIVE_OUT_RATE)
         prev = os.environ.get("GEMINI_API_KEY")
@@ -571,6 +578,571 @@ class TestGeminiLive(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer hermes-secret")
         self.assertEqual(headers["X-Hermes-Session-Id"], "pickup-live-test")
         self.assertEqual(body["model"], "ayaan")
+
+
+class TestTaskBriefMaleVoiceAndCallLog(unittest.TestCase):
+    def test_male_voice_defaults(self):
+        from pickup.live import _bidi_setup_payload, _interactions_create_payload
+        from pickup.tts import TTS_SPECS
+
+        cfg = Config()
+        self.assertEqual(cfg.live.voice, "Charon")
+        self.assertEqual(cfg.live.duplex_voice, "Puck")
+        self.assertEqual(cfg.tts.voice, "en-IN-PrabhatNeural")
+        self.assertEqual(cfg.tts.voice_hi, "hi-IN-MadhurNeural")
+        self.assertEqual(TTS_SPECS["edge"].default_voice, "en-IN-PrabhatNeural")
+        self.assertEqual(TTS_SPECS["edge"].default_voice_hi, "hi-IN-MadhurNeural")
+        self.assertEqual(TTS_SPECS["gemini_live_1"].default_voice, "Charon")
+        self.assertEqual(TTS_SPECS["gemini_live_duplex_1"].default_voice, "Puck")
+
+        bidi = _bidi_setup_payload(cfg, "models/gemini-live-1")
+        self.assertEqual(
+            bidi["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+            "Charon",
+        )
+        duplex = _interactions_create_payload(cfg, "gemini-live-duplex-1")
+        self.assertEqual(duplex["generation_config"]["speech_config"][0]["voice"], "Puck")
+
+    def test_session_binding_priority_and_env(self):
+        from pickup.live import resolve_toby_session_id
+
+        cfg = Config()
+        self.assertEqual(resolve_toby_session_id(cfg), "pickup-live-20261225")
+        cfg.llm.session_id = "llm-sess"
+        self.assertEqual(resolve_toby_session_id(cfg), "llm-sess")
+        cfg.live.toby_session_id = "live-sess"
+        self.assertEqual(resolve_toby_session_id(cfg), "live-sess")
+        cfg.call.session = "call-sess"
+        self.assertEqual(resolve_toby_session_id(cfg), "call-sess")
+        self.assertEqual(resolve_toby_session_id(cfg, "explicit-sess"), "explicit-sess")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = Path(tmp) / "task.md"
+            tf.write_text("Ask if the restaurant is pet-friendly.", encoding="utf-8")
+            os.environ["PICKUP_CALL_TASK_FILE"] = str(tf)
+            os.environ["PICKUP_CALL_SESSION"] = "local-thread-99"
+            try:
+                loaded = load_config(None)
+            finally:
+                os.environ.pop("PICKUP_CALL_TASK_FILE", None)
+                os.environ.pop("PICKUP_CALL_SESSION", None)
+            self.assertEqual(loaded.call.task_file, str(tf))
+            self.assertEqual(loaded.call.session, "local-thread-99")
+
+    def test_live_task_brief_and_calllog_folder(self):
+        import base64
+        import json
+        from pickup.live import LIVE_OUT_RATE
+
+        pcm_out = (np.ones(480, dtype=np.float32) * 0.1 * 32767.0).astype("<i2").tobytes()
+        pcm_b64 = base64.b64encode(pcm_out).decode("ascii")
+
+        fake_ws = _FakeWs([
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {"id": "c1", "name": "ask_toby", "args": {"question": "What breed is Coco?"}}
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "inputTranscription": {"text": "Yes, small dogs are welcome on the patio."},
+                    "outputTranscription": {"text": "Great, thank you so much!"},
+                    "modelTurn": {
+                        "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_b64}}]
+                    },
+                    "turnComplete": True,
+                }
+            },
+            {"goAway": {"timeLeft": "0s"}},
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task_path = Path(tmp) / "demo.md"
+            task_path.write_text("DEMO TASK: ask whether the restaurant is pet-friendly.", encoding="utf-8")
+            log_root = Path(tmp) / "nas-calls"
+
+            cfg = Config()
+            cfg.llm.backend = "gemini_live_1"
+            cfg.call.max_seconds = 5.0
+            cfg.call.idle_hangup_s = 5.0
+            cfg.call.task_file = str(task_path)
+            cfg.call.session = "local-thread-demo"
+            cfg.calllog.dir = str(log_root)
+
+            audio = FileIO(tone(0.3), in_rate=SR, out_rate=LIVE_OUT_RATE)
+            prev = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            try:
+                sess = CallSession(
+                    cfg,
+                    audio=audio,
+                    dialer=MockDialer(),
+                    live_ws_factory=lambda proto, key: fake_ws,
+                    live_toby_fn=lambda q: "Coco is a Shih Tzu puppy.",
+                )
+                res = sess.run(number="+919876543210", greeting="")
+            finally:
+                if prev is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev
+
+            # Verify system instruction got CALL BRIEFING and bidi sent kickoff turn
+            sys_text = fake_ws.sent[0]["setup"]["systemInstruction"]["parts"][0]["text"]
+            self.assertIn("CALL BRIEFING (from Toby — Ayaan's Hermes agent):", sys_text)
+            self.assertIn("pet-friendly", sys_text)
+            self.assertTrue(any("clientContent" in m for m in fake_ws.sent))
+
+            # Verify call log folder contents (single mixed call.wav, no legacy caller.wav/bot.wav)
+            self.assertTrue(res.log_dir)
+            folder = Path(res.log_dir)
+            self.assertTrue(folder.is_dir())
+            self.assertIn("_919876543210", folder.name)
+            for fname in ("call.wav", "transcript.txt", "meta.json", "call.log"):
+                self.assertTrue((folder / fname).is_file(), f"missing {fname}")
+            self.assertFalse((folder / "caller.wav").exists())
+            self.assertFalse((folder / "bot.wav").exists())
+
+            mix_samples, mix_rate = read_wav(folder / "call.wav")
+            self.assertEqual(mix_rate, 24000)
+            self.assertGreater(len(mix_samples), 0)
+
+            transcript = (folder / "transcript.txt").read_text(encoding="utf-8")
+            self.assertIn("ask_toby: Q: What breed is Coco?", transcript)
+            self.assertIn("ask_toby: A: Coco is a Shih Tzu puppy.", transcript)
+            self.assertIn("caller: Yes, small dogs are welcome on the patio.", transcript)
+            self.assertIn("bot: Great, thank you so much!", transcript)
+
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["number"], "+919876543210")
+            self.assertEqual(meta["session_id"], "local-thread-demo")
+            self.assertEqual(meta["voice"], "Charon")
+            self.assertIn("pet-friendly", meta["task"])
+            self.assertEqual(meta["end_reason"], "go_away")
+            self.assertEqual(meta["turn_count"], 1)
+            self.assertEqual(meta["audio"]["file"], "call.wav")
+            self.assertEqual(meta["audio"]["rate"], 24000)
+            self.assertGreater(meta["audio"]["duration_s"], 0.0)
+
+    def test_calllog_permission_fallback_and_cli_calls_sync(self):
+        import errno
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from pickup.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "local-calls"
+            nas_dir = Path(tmp) / "nas-calls"
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                f'[calllog]\ndir = "{nas_dir}"\nlocal_dir = "{local_dir}"\n'
+            )
+            cfg = load_config(cfg_path)
+            cfg.stt.backend = "scripted"
+            cfg.llm.backend = "echo"
+            cfg.tts.backend = "silent"
+            cfg.call.idle_hangup_s = 1.0
+            cfg.call.listen_timeout_s = 1.5
+            cfg.vad.silence_s = 0.5
+
+            # Force NAS write failure (EPERM) -> should fall back to local_dir
+            def fail_probe(_target):
+                return False, "Operation not permitted — grant Pickup network-volume access"
+
+            caller = np.concatenate([silence(0.2), tone(0.8), silence(1.5)])
+            audio = FileIO(caller, in_rate=SR, out_rate=24000)
+            with patch("pickup.calllog._probe_writable_dir", side_effect=fail_probe):
+                sess = CallSession(
+                    cfg,
+                    audio=audio,
+                    stt=ScriptedStt(["hello"]),
+                    llm=EchoLlm(),
+                    tts=SilentTts(24000),
+                    dialer=MockDialer(),
+                )
+                res = sess.run(number="+911234567890", greeting="Hi.")
+
+            folder = Path(res.log_dir)
+            self.assertEqual(folder.parent, local_dir)
+            call_log_txt = (folder / "call.log").read_text(encoding="utf-8")
+            self.assertIn("Operation not permitted", call_log_txt)
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["storage"], "local")
+            self.assertEqual(meta["ended_by"], "timeout")
+            self.assertEqual(meta["end_reason"], "idle")
+
+            # pickup calls --json lists the local folder
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["--config", str(cfg_path), "calls", "--json"])
+            self.assertEqual(rc, 0)
+            listed = json.loads(buf.getvalue())["calls"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["number"], "+911234567890")
+            self.assertEqual(listed[0]["ended_by"], "timeout")
+
+            # pickup sync-calls copies local folder into nas_dir
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["--config", str(cfg_path), "sync-calls", "--json"])
+            self.assertEqual(rc, 0)
+            sync_res = json.loads(buf.getvalue())
+            self.assertTrue(sync_res["ok"])
+            self.assertEqual(sync_res["copied"], [folder.name])
+            self.assertTrue((nas_dir / folder.name / "meta.json").is_file())
+
+
+class TestEndCallAndRemoteHangup(unittest.TestCase):
+    def test_tool_declarations_and_system_instruction_both_protocols(self):
+        from pickup.live import _bidi_setup_payload, _interactions_create_payload
+
+        cfg = Config()
+        bidi = _bidi_setup_payload(cfg, "models/gemini-live-1")
+        bidi_names = [d["name"] for d in bidi["setup"]["tools"][0]["functionDeclarations"]]
+        self.assertEqual(bidi_names, ["ask_toby", "end_call"])
+        bidi_sys = bidi["setup"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("end_call", bidi_sys)
+
+        duplex = _interactions_create_payload(cfg, "gemini-live-duplex-1")
+        duplex_names = [t["name"] for t in duplex["tools"]]
+        self.assertEqual(duplex_names, ["ask_toby", "end_call"])
+        self.assertIn("end_call", duplex["system_instruction"])
+
+        # Even if ask_toby is disabled, end_call remains declared
+        cfg.live.enable_toby_tool = False
+        bidi2 = _bidi_setup_payload(cfg, "models/gemini-live-1")
+        self.assertEqual(
+            [d["name"] for d in bidi2["setup"]["tools"][0]["functionDeclarations"]],
+            ["end_call"],
+        )
+        duplex2 = _interactions_create_payload(cfg, "gemini-live-duplex-1")
+        self.assertEqual([t["name"] for t in duplex2["tools"]], ["end_call"])
+
+    def test_bidi_end_call_drains_audio_hangs_up_and_logs(self):
+        import base64
+        import json
+        from pickup.live import LIVE_OUT_RATE
+
+        pcm_out = (np.ones(480, dtype=np.float32) * 0.1 * 32767.0).astype("<i2").tobytes()
+        pcm_b64 = base64.b64encode(pcm_out).decode("ascii")
+
+        fake_ws = _FakeWs([
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "outputTranscription": {"text": "Thanks, goodbye!"},
+                    "modelTurn": {
+                        "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_b64}}]
+                    },
+                    "turnComplete": True,
+                }
+            },
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {"id": "end_1", "name": "end_call", "args": {"reason": "got restaurant info"}}
+                    ]
+                }
+            },
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.llm.backend = "gemini_live_1"
+            cfg.call.max_seconds = 10.0
+            cfg.call.idle_hangup_s = 10.0
+            cfg.calllog.dir = tmp
+
+            audio = FileIO(tone(0.3), in_rate=SR, out_rate=LIVE_OUT_RATE)
+            dialer = MockDialer()
+            prev = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            try:
+                sess = CallSession(
+                    cfg,
+                    audio=audio,
+                    dialer=dialer,
+                    live_ws_factory=lambda proto, key: fake_ws,
+                    phone_state_fn=lambda: ("active", "00:05"),
+                )
+                res = sess.run(number="+919876543210", greeting="")
+            finally:
+                if prev is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev
+
+            self.assertEqual(res.end_reason, "agent_hangup")
+            self.assertEqual(res.ended_by, "agent")
+            self.assertEqual(dialer.hangups, 1)
+            self.assertTrue(fake_ws.closed)
+            self.assertGreater(len(audio.spoken), 0)
+            # Tool response ack sent for end_call
+            tool_resps = [m for m in fake_ws.sent if "toolResponse" in m]
+            self.assertTrue(any(
+                fr.get("name") == "end_call" and fr.get("id") == "end_1"
+                for m in tool_resps
+                for fr in m["toolResponse"]["functionResponses"]
+            ))
+            folder = Path(res.log_dir)
+            transcript = (folder / "transcript.txt").read_text(encoding="utf-8")
+            self.assertIn("[agent ended call: got restaurant info]", transcript)
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["end_reason"], "agent_hangup")
+            self.assertEqual(meta["ended_by"], "agent")
+            self.assertEqual(meta["end_detail"], "got restaurant info")
+
+    def test_duplex_ask_toby_and_duplicate_end_call(self):
+        import base64
+        import json
+        from pickup.live import LIVE_OUT_RATE
+
+        pcm_out = (np.ones(480, dtype=np.float32) * 0.1 * 32767.0).astype("<i2").tobytes()
+        pcm_b64 = base64.b64encode(pcm_out).decode("ascii")
+
+        fake_ws = _FakeWs([
+            {"event_type": "interaction.created", "interaction_id": "v1_dup"},
+            {
+                "event_type": "function_call",
+                "call_id": "fc_toby",
+                "name": "ask_toby",
+                "arguments": {"question": "Can we book 8 PM?"},
+            },
+            {"event_type": "output.audio.append", "stream_id": "out_0", "data": pcm_b64},
+            {
+                "event_type": "function_call",
+                "call_id": "fc_end_1",
+                "name": "end_call",
+                "arguments": {"reason": "booking confirmed"},
+            },
+            {
+                "event_type": "function_call",
+                "call_id": "fc_end_2",
+                "name": "end_call",
+                "arguments": {"reason": "duplicate"},
+            },
+        ])
+
+        toby_seen: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.tts.backend = "gemini_live_duplex_1"
+            cfg.call.max_seconds = 10.0
+            cfg.call.idle_hangup_s = 10.0
+            cfg.calllog.dir = tmp
+
+            audio = FileIO(tone(0.3), in_rate=SR, out_rate=LIVE_OUT_RATE)
+            dialer = MockDialer()
+            prev = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            try:
+                sess = CallSession(
+                    cfg,
+                    audio=audio,
+                    dialer=dialer,
+                    live_ws_factory=lambda proto, key: fake_ws,
+                    live_toby_fn=lambda q: (toby_seen.append(q) or "Yes, 8 PM is good."),
+                    phone_state_fn=lambda: ("active", "00:10"),
+                )
+                res = sess.run(number="+919876543210", greeting="")
+            finally:
+                if prev is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev
+
+            self.assertEqual(toby_seen, ["Can we book 8 PM?"])
+            self.assertEqual(res.end_reason, "agent_hangup")
+            self.assertEqual(res.ended_by, "agent")
+            self.assertEqual(dialer.hangups, 1)
+            fn_results = [m for m in fake_ws.sent if m.get("event_type") == "function_result"]
+            self.assertTrue(any(m.get("name") == "ask_toby" for m in fn_results))
+            self.assertTrue(any(m.get("name") == "end_call" and m.get("call_id") == "fc_end_1" for m in fn_results))
+            folder = Path(res.log_dir)
+            transcript = (folder / "transcript.txt").read_text(encoding="utf-8")
+            self.assertEqual(transcript.count("[agent ended call:"), 1)
+            self.assertIn("[agent ended call: booking confirmed]", transcript)
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["ended_by"], "agent")
+            self.assertEqual(meta["end_reason"], "agent_hangup")
+
+    def test_remote_hangup_closes_promptly_and_logs_caller_ended(self):
+        import asyncio
+        import json
+        import time as _time
+        from pickup.live import LIVE_OUT_RATE
+
+        class _SilentHoldWs:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+                self._setup_sent = False
+
+            async def send_json(self, obj):
+                self.sent.append(obj)
+
+            async def receive_json(self):
+                if not self._setup_sent:
+                    self._setup_sent = True
+                    return {"setupComplete": {}}
+                await asyncio.sleep(0.2)
+                return {}
+
+            async def close(self):
+                self.closed = True
+
+        # Active for 2 polls, then Phone app goes away ("no-phone-app")
+        states = iter([("active", "00:01"), ("active", "00:02"), ("no-phone-app", "")])
+        fake_ws = _SilentHoldWs()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.llm.backend = "gemini_live_1"
+            cfg.call.max_seconds = 10.0
+            cfg.call.idle_hangup_s = 10.0
+            cfg.live.phone_poll_s = 0.05
+            cfg.calllog.dir = tmp
+
+            audio = FileIO(tone(1.0), in_rate=SR, out_rate=LIVE_OUT_RATE)
+            dialer = MockDialer()
+            prev = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            t0 = _time.monotonic()
+            try:
+                with self.assertLogs("pickup", level="INFO"):
+                    sess = CallSession(
+                        cfg,
+                        audio=audio,
+                        dialer=dialer,
+                        live_ws_factory=lambda proto, key: fake_ws,
+                        phone_state_fn=lambda: next(states, ("no-phone-app", "")),
+                    )
+                    res = sess.run(number="+919876543210", greeting="")
+            finally:
+                if prev is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev
+            elapsed = _time.monotonic() - t0
+
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(res.end_reason, "remote_hangup")
+            self.assertEqual(res.ended_by, "caller")
+            self.assertTrue(fake_ws.closed)
+            self.assertEqual(dialer.hangups, 1)
+            folder = Path(res.log_dir)
+            transcript = (folder / "transcript.txt").read_text(encoding="utf-8")
+            self.assertIn("[caller ended the call]", transcript)
+            call_log = (folder / "call.log").read_text(encoding="utf-8")
+            self.assertIn("since_last_active=", call_log)
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["end_reason"], "remote_hangup")
+            self.assertEqual(meta["ended_by"], "caller")
+            self.assertIn("remote_hangup_detect_s", meta)
+
+
+class TestSingleCallWavTimeline(unittest.TestCase):
+    def test_single_call_wav_preserves_gaps_and_both_sides(self):
+        import json
+        from unittest.mock import patch
+        from pickup.calllog import CALL_WAV_RATE, CallLogger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.calllog.dir = tmp
+
+            clock = [100.0]
+
+            def fake_monotonic() -> float:
+                return clock[0]
+
+            caller_seg = tone(0.1, freq=440.0, amp=0.3)  # 16 kHz, 0.1 s
+            t_bot = np.arange(int(0.1 * CALL_WAV_RATE), dtype=np.float32) / CALL_WAV_RATE
+            bot_seg = (0.3 * np.sin(2 * np.pi * 880.0 * t_bot)).astype(np.float32)
+
+            with patch("pickup.calllog.time.monotonic", side_effect=fake_monotonic):
+                logger = CallLogger(cfg, number="+919876543210", mode="live")
+                logger.start()
+                # Caller speaks at t = 0.0 s
+                logger.add_caller_audio(caller_seg, 16000)
+                # 0.4 s gap on the call timeline, then bot speaks at t = 0.4 s
+                clock[0] = 100.4
+                logger.add_bot_audio(bot_seg, CALL_WAV_RATE)
+                folder = logger.finish(turns=[], end_reason="agent_hangup", duration_s=0.6)
+
+            self.assertIsNotNone(folder)
+            self.assertTrue((folder / "call.wav").is_file())
+            self.assertFalse((folder / "caller.wav").exists())
+            self.assertFalse((folder / "bot.wav").exists())
+
+            mix, rate = read_wav(folder / "call.wav")
+            self.assertEqual(rate, CALL_WAV_RATE)
+            self.assertAlmostEqual(len(mix) / float(rate), 0.6, places=2)
+
+            # Caller region [0.00s .. 0.10s]
+            caller_rms = rms(mix[0:int(0.10 * rate)])
+            # Silence gap [0.12s .. 0.38s]
+            gap_rms = rms(mix[int(0.12 * rate):int(0.38 * rate)])
+            # Bot region [0.40s .. 0.50s]
+            bot_rms = rms(mix[int(0.40 * rate):int(0.50 * rate)])
+            # Trailing silence [0.52s .. 0.60s]
+            tail_rms = rms(mix[int(0.52 * rate):])
+
+            self.assertGreater(caller_rms, 0.15)
+            self.assertLess(gap_rms, 1e-4)
+            self.assertGreater(bot_rms, 0.15)
+            self.assertLess(tail_rms, 1e-4)
+
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(meta["caller_audio_s"], 0.1, places=3)
+            self.assertAlmostEqual(meta["bot_audio_s"], 0.1, places=3)
+            self.assertEqual(meta["audio"], {"file": "call.wav", "rate": 24000, "duration_s": 0.6})
+
+    def test_overlap_clipping_burst_and_edge_cases(self):
+        from unittest.mock import patch
+        from pickup.calllog import CALL_WAV_RATE, CallLogger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.calllog.dir = tmp
+
+            # 1) Overlapping loud caller + bot should sum and clip cleanly to [-1, 1]
+            clock = [50.0]
+            with patch("pickup.calllog.time.monotonic", side_effect=lambda: clock[0]):
+                logger = CallLogger(cfg, number="111", mode="live")
+                logger.start()
+                # Zero-length chunks are ignored safely
+                logger.add_caller_audio(np.zeros(0, dtype=np.float32), 16000)
+                logger.add_bot_audio(np.zeros(0, dtype=np.float32), 24000)
+                # Overlapping speakers at t=0.0
+                logger.add_caller_audio(np.full(1600, 0.8, dtype=np.float32), 16000)  # 0.1s
+                logger.add_bot_audio(np.full(2400, 0.8, dtype=np.float32), 24000)     # 0.1s
+                # Single huge chunk exceeding duration_s
+                clock[0] = 50.2
+                logger.add_bot_audio(np.full(24000, 0.25, dtype=np.float32), 24000)   # 1.0s -> ends at 1.2s
+                folder = logger.finish(turns=[], end_reason="idle", duration_s=0.5)
+
+            mix, rate = read_wav(folder / "call.wav")
+            self.assertEqual(rate, CALL_WAV_RATE)
+            self.assertAlmostEqual(len(mix) / float(rate), 1.2, places=2)
+            # First 0.1s was 0.8 + 0.8 = 1.6 -> clipped to ~1.0
+            self.assertGreater(float(np.mean(mix[100:2300])), 0.99)
+            self.assertLessEqual(float(np.max(np.abs(mix))), 1.0)
+            # Gap [0.11s .. 0.19s] is silence
+            self.assertLess(rms(mix[int(0.11 * rate):int(0.19 * rate)]), 1e-4)
+
+            # 2) Empty call (no audio, duration 0) writes valid empty call.wav
+            logger2 = CallLogger(cfg, number="222", mode="live")
+            logger2.start()
+            folder2 = logger2.finish(turns=[], end_reason="idle", duration_s=0.0)
+            mix2, rate2 = read_wav(folder2 / "call.wav")
+            self.assertEqual(rate2, CALL_WAV_RATE)
+            self.assertEqual(len(mix2), 0)
 
 
 if __name__ == "__main__":

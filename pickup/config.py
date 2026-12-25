@@ -76,8 +76,8 @@ class LlmConfig:
 @dataclass
 class TtsConfig:
     backend: str = "edge"  # edge | kokoro | kitten | chatterbox | f5 | silent | gemini_live_1 | gemini_live_duplex_1
-    voice: str = "en-IN-NeerjaNeural"
-    voice_hi: str = ""  # used automatically when the reply contains Devanagari
+    voice: str = "en-IN-PrabhatNeural"
+    voice_hi: str = "hi-IN-MadhurNeural"  # used automatically when the reply contains Devanagari
     rate: str = "+0%"
     worker_python: str = "~/tts-eval/venv/bin/python"
     ref_audio: str = ""  # optional reference wav for zero-shot engines (chatterbox, f5)
@@ -90,6 +90,9 @@ class CallConfig:
     idle_hangup_s: float = 15.0
     listen_timeout_s: float = 20.0
     answer_timeout_s: float = 45.0
+    task: str = ""  # inline task briefing (PICKUP_CALL_TASK)
+    task_file: str = ""  # path to task briefing markdown/text file (PICKUP_CALL_TASK_FILE)
+    session: str = ""  # initiating Hermes session id (PICKUP_CALL_SESSION)
 
 
 @dataclass
@@ -106,8 +109,8 @@ class IncomingConfig:
 @dataclass
 class LiveConfig:
     api_key_env: str = "GEMINI_API_KEY"
-    voice: str = "Aoede"  # default voice for gemini-live-1 (BidiGenerateContent)
-    duplex_voice: str = "Fola"  # default voice for gemini-live-duplex-1 (Interactions Live)
+    voice: str = "Charon"  # default male voice for gemini-live-1 (BidiGenerateContent)
+    duplex_voice: str = "Puck"  # default male voice for gemini-live-duplex-1 (Interactions Live)
     language: str = "en-US"
     thinking_level: str = ""
     system: str = ""  # optional override; empty uses Toby live phone persona
@@ -116,8 +119,18 @@ class LiveConfig:
     toby_api_key_env: str = "HERMES_API_SERVER_KEY"
     toby_session_id: str = ""  # empty falls back to llm.session_id
     enable_toby_tool: bool = True
-    phone_poll_s: float = 1.5
+    phone_poll_s: float = 1.0
     silence_hangup_s: float = 0.0  # 0 falls back to call.idle_hangup_s
+
+
+@dataclass
+class CallLogConfig:
+    enabled: bool = True
+    dir: str = ""  # empty = auto (detect/mount NAS share, fallback to local_dir)
+    nas_url: str = "//guest@192.168.68.129/Files"
+    nas_mount_point: str = "~/Library/Caches/pickup-nas"
+    subdir: str = "pickup-calls"
+    local_dir: str = "~/Library/Logs/pickup/calls"
 
 
 @dataclass
@@ -130,6 +143,7 @@ class Config:
     call: CallConfig = field(default_factory=CallConfig)
     incoming: IncomingConfig = field(default_factory=IncomingConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
+    calllog: CallLogConfig = field(default_factory=CallLogConfig)
 
 
 _SECTIONS: dict[str, type] = {
@@ -141,6 +155,7 @@ _SECTIONS: dict[str, type] = {
     "call": CallConfig,
     "incoming": IncomingConfig,
     "live": LiveConfig,
+    "calllog": CallLogConfig,
 }
 
 T = TypeVar("T")

@@ -12,11 +12,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from pathlib import Path
+
 import numpy as np
 
 from .audio import AudioIO, FileIO, SoundDeviceIO
+from .calllog import CallLogger, infer_ended_by
 from .config import Config
-from .live import LIVE_BACKEND_MODELS, GeminiLiveSession
+from .live import LIVE_BACKEND_MODELS, GeminiLiveSession, resolve_toby_session_id
 from .llm import (
     BRAIN_SPECS,
     NVIDIA_DEFAULT_API_KEY_ENV,
@@ -55,6 +58,19 @@ class CallResult:
     turns: list[Turn] = field(default_factory=list)
     duration_s: float = 0.0
     end_reason: str = "unknown"
+    ended_by: str = ""
+    log_dir: str = ""
+
+
+def resolve_task_text(task: str = "", task_file: str = "") -> str:
+    """Resolve inline task text or read task_file."""
+    if (task or "").strip():
+        return task.strip()
+    tf = (task_file or "").strip()
+    if tf:
+        p = Path(tf).expanduser()
+        return p.read_text(encoding="utf-8").strip()
+    return ""
 
 
 def build_audio(cfg: Config, *, caller_audio: np.ndarray | None = None) -> AudioIO:
@@ -172,6 +188,7 @@ class CallSession:
             self.listener = Listener(self.audio, cfg.vad)
         self._last_tts_s: float = 0.0
         self._last_play_s: float = 0.0
+        self._call_logger: CallLogger | None = None
 
     def say(self, text: str) -> None:
         """Speak a line and swallow our own BlackHole echo while it plays.
@@ -196,6 +213,8 @@ class CallSession:
         self._last_tts_s = time.monotonic() - t_tts
         if samples is None or not len(samples):
             return
+        if self._call_logger is not None:
+            self._call_logger.add_bot_audio(samples, self.audio.out_rate)
         dur = len(samples) / float(self.audio.out_rate)
         stop = threading.Event()
 
@@ -246,13 +265,65 @@ class CallSession:
         log.warning("call not answered within %.0fs; continuing", timeout_s)
         return False
 
-    def run(self, number: str | None = None, greeting: str | None = None) -> CallResult:
+    def run(
+        self,
+        number: str | None = None,
+        greeting: str | None = None,
+        *,
+        task: str | None = None,
+        session_id: str | None = None,
+    ) -> CallResult:
         """Place the call (if a number is given) and run the conversation loop."""
         result = CallResult()
         greeting = self.cfg.call.greeting if greeting is None else greeting
+        task_text = (
+            task.strip()
+            if task is not None
+            else resolve_task_text(self.cfg.call.task, self.cfg.call.task_file)
+        )
+        eff_session_id = (
+            resolve_toby_session_id(self.cfg, session_id or "")
+            if self.live_backend
+            else (session_id or self.cfg.call.session or self.cfg.llm.session_id or "").strip()
+        )
+        if self.live_backend:
+            _proto, live_model = LIVE_BACKEND_MODELS[self.live_backend]
+            call_backend = self.live_backend
+            call_model = live_model
+            call_voice = (
+                (self.cfg.live.duplex_voice or "Puck")
+                if _proto == "interactions"
+                else (self.cfg.live.voice or "Charon")
+            )
+            call_mode = "live"
+        else:
+            call_backend = f"{self.cfg.stt.backend}+{self.cfg.llm.backend}+{self.cfg.tts.backend}"
+            call_model = self.cfg.llm.model
+            call_voice = self.cfg.tts.voice
+            call_mode = "pipeline"
+
+        call_logger = CallLogger(
+            self.cfg,
+            number=number,
+            mode=call_mode,
+            backend=call_backend,
+            model=call_model,
+            voice=call_voice,
+            task=task_text,
+            session_id=eff_session_id,
+        )
+        self._call_logger = call_logger
+        call_logger.start()
+
+        if task_text and not self.live_backend and isinstance(self.llm, ChatLlm):
+            briefing_block = f"\n\nCALL BRIEFING (from Toby — Ayaan's Hermes agent):\n{task_text}"
+            if briefing_block not in (self.llm.system or ""):
+                self.llm.system = (self.llm.system or "") + briefing_block
+
         started = time.monotonic()
         prev_defaults = None
         dialed = False
+        extra_meta: dict[str, object] = {}
         try:
             if number and sys.platform == "darwin" and isinstance(self.audio, SoundDeviceIO) \
                     and getattr(self.cfg.audio, "route_system_default", True):
@@ -288,13 +359,22 @@ class CallSession:
                     phone_state_fn=pstate_fn,
                     toby_fn=self.live_toby_fn,
                     ws_factory=self.live_ws_factory,
+                    task=task_text,
+                    session_id=eff_session_id,
+                    call_logger=call_logger,
                 )
-                lres = live.run(greeting=greeting)
+                lres = live.run(greeting=greeting, task=task_text)
                 result.turns = [Turn(caller=t.caller, bot=t.bot) for t in lres.turns]
                 result.end_reason = lres.end_reason
+                result.ended_by = infer_ended_by(lres.end_reason, lres.ended_by)
+                if lres.end_detail:
+                    extra_meta["end_detail"] = lres.end_detail
+                if lres.remote_hangup_detect_s is not None:
+                    extra_meta["remote_hangup_detect_s"] = lres.remote_hangup_detect_s
                 return result
             if greeting:
                 log.info("bot: %s", greeting)
+                call_logger.add_transcript("bot", greeting)
                 self.say(greeting)
             while True:
                 elapsed = time.monotonic() - started
@@ -308,6 +388,7 @@ class CallSession:
                 if utterance is None:
                     result.end_reason = "idle" if time.monotonic() - started < self.cfg.call.max_seconds else "max_duration"
                     break
+                call_logger.add_caller_audio(utterance, self.audio.in_rate)
                 endpoint_s = self.listener.last_endpoint_s
                 t_stt = time.monotonic()
                 try:
@@ -319,6 +400,7 @@ class CallSession:
                 if not text:
                     continue
                 log.info("caller: %s", text)
+                call_logger.add_transcript("caller", text)
                 t_llm = time.monotonic()
                 try:
                     reply = self.llm.reply(text)
@@ -327,6 +409,7 @@ class CallSession:
                     reply = "Sorry, could you say that again?"
                 llm_s = time.monotonic() - t_llm
                 log.info("bot: %s", reply)
+                call_logger.add_transcript("bot", reply)
                 turn = Turn(caller=text, bot=reply)
                 result.turns.append(turn)
                 if self.on_turn:
@@ -355,6 +438,20 @@ class CallSession:
             except Exception:
                 pass
             result.duration_s = time.monotonic() - started
+            result.ended_by = infer_ended_by(result.end_reason, result.ended_by)
+            try:
+                folder = call_logger.finish(
+                    turns=result.turns,
+                    end_reason=result.end_reason,
+                    ended_by=result.ended_by,
+                    duration_s=result.duration_s,
+                    extra_meta=extra_meta or None,
+                )
+                if folder is not None:
+                    result.log_dir = str(folder)
+            except Exception as exc:
+                log.warning("calllog finish failed: %s", exc)
+            self._call_logger = None
             if prev_defaults and any(prev_defaults):
                 try:
                     from .audio import set_default_devices
