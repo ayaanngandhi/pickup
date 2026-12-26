@@ -1778,6 +1778,11 @@ class TestDuplexBargeIn(unittest.TestCase):
                 if 3 <= self._step <= 6:
                     return {"event_type": "output.audio.append", "stream_id": "out_1", "data": chunk_b64}
                 if self._step == 7:
+                    # wait until at least one bot chunk has actually been written before interrupting
+                    for _ in range(100):
+                        if audio.spoken:
+                            break
+                        await asyncio.sleep(0.01)
                     # Documented Interactions API server interrupt event clears queued playback
                     return {"event_type": "output.interrupted"}
                 if self._step == 8:
