@@ -110,8 +110,8 @@ class IncomingConfig:
 class LiveConfig:
     api_key_env: str = "GEMINI_API_KEY"
     key_state_file: str = ""  # empty = ~/.config/pickup/key_state.json (or PICKUP_KEY_STATE_FILE)
-    voice: str = "Jori"  # default voice for gemini-live-1 (BidiGenerateContent)
-    duplex_voice: str = "Jori"  # default voice for gemini-live-duplex-1 (Interactions Live)
+    voice: str = "Rami"  # default voice for gemini-live-1 (BidiGenerateContent)
+    duplex_voice: str = "Rami"  # default voice for gemini-live-duplex-1 (Interactions Live)
     language: str = "en-US"
     thinking_level: str = ""
     system: str = ""  # optional override; empty uses default live phone persona

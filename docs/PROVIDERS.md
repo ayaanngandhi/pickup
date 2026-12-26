@@ -29,12 +29,12 @@ pickup use gemini_live_duplex_1
 
 ### Voice configuration
 
-The default voice for all Google Gemini Live requests is **`Jori`**:
+The default voice for all Google Gemini Live requests is **`Rami`**:
 
 ```toml
 [live]
-voice = "Jori"           # used by gemini_live_1 (BidiGenerateContent)
-duplex_voice = "Jori"    # used by gemini_live_duplex_1 (Interactions Live)
+voice = "Rami"           # used by gemini_live_1 (BidiGenerateContent)
+duplex_voice = "Rami"    # used by gemini_live_duplex_1 (Interactions Live)
 language = "en-US"
 ```
 

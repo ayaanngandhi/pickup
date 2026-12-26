@@ -254,7 +254,7 @@ def query_toby_brain(
 
 
 def _bidi_setup_payload(cfg: Config, model: str, greeting: str = "", task: str = "") -> dict[str, Any]:
-    voice = (cfg.live.voice or "Jori").strip()
+    voice = (cfg.live.voice or "Rami").strip()
     setup: dict[str, Any] = {
         "model": model,
         "generationConfig": {
@@ -317,7 +317,7 @@ def _bidi_setup_payload(cfg: Config, model: str, greeting: str = "", task: str =
 
 
 def _interactions_create_payload(cfg: Config, model: str, greeting: str = "", task: str = "") -> dict[str, Any]:
-    voice = (cfg.live.duplex_voice or "Jori").strip()
+    voice = (cfg.live.duplex_voice or "Rami").strip()
     language = (cfg.live.language or "en-US").strip()
     gen_cfg: dict[str, Any] = {
         "speech_config": [{"voice": voice, "language": language}],

@@ -78,7 +78,7 @@ Selected when `tts.backend` or `llm.backend` is `gemini_live_1` or
   interruption handling, and function calling (`ask_toby`, `end_call`).
 - **`gemini_live_duplex_1`** (`gemini-live-duplex-1`, Live Interactions WebSocket):
   true full-duplex continuous streaming with async function calling.
-- Default voice for both protocols is **`Jori`** (`live.voice` / `live.duplex_voice`).
+- Default voice for both protocols is **`Rami`** (`live.voice` / `live.duplex_voice`).
 
 ### 2. Classic pipeline (STT → LLM → TTS)
 Half-duplex turn-taking loop:

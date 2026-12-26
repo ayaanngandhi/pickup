@@ -1,6 +1,6 @@
 # pickup configuration — copy to ~/.config/pickup/config.toml
 # Every key can be overridden with PICKUP_<SECTION>_<KEY> env vars,
-# e.g. PICKUP_AUDIO_BACKEND=file  PICKUP_LLM_MODEL=llama3.2  PICKUP_LIVE_VOICE=Jori
+# e.g. PICKUP_AUDIO_BACKEND=file  PICKUP_LLM_MODEL=llama3.2  PICKUP_LIVE_VOICE=Rami
 #
 # Secrets live in ~/.config/pickup/env (KEY=VALUE lines, chmod 600):
 #   GEMINI_API_KEYS=key1,key2,key3     # primary provider (Gemini Live); comma-separated pool
@@ -63,8 +63,8 @@ ref_audio = ""                     # optional reference WAV for zero-shot voices
 [live]
 api_key_env = "GEMINI_API_KEY"     # pool also reads GEMINI_API_KEYS automatically
 key_state_file = ""                # empty = ~/.config/pickup/key_state.json
-voice = "Jori"                     # voice for gemini_live_1 (BidiGenerateContent)
-duplex_voice = "Jori"              # voice for gemini_live_duplex_1 (Interactions Live)
+voice = "Rami"                     # voice for gemini_live_1 (BidiGenerateContent)
+duplex_voice = "Rami"              # voice for gemini_live_duplex_1 (Interactions Live)
 language = "en-US"
 thinking_level = ""
 system = ""                        # optional custom system instruction; empty uses default phone persona

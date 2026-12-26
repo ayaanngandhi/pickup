@@ -331,9 +331,9 @@ class CallSession:
             call_backend = self.live_backend
             call_model = live_model
             call_voice = (
-                (self.cfg.live.duplex_voice or "Jori")
+                (self.cfg.live.duplex_voice or "Rami")
                 if _proto == "interactions"
-                else (self.cfg.live.voice or "Jori")
+                else (self.cfg.live.voice or "Rami")
             )
             call_mode = "live"
         else:

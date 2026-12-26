@@ -25,7 +25,7 @@ variables.
 ## Key features
 
 - **Primary provider: Gemini Live S2S** — `gemini_live_1` (BidiGenerateContent) and
-  `gemini_live_duplex_1` (Live Interactions full-duplex), default voice **`Jori`**,
+  `gemini_live_duplex_1` (Live Interactions full-duplex), default voice **`Rami`**,
   with built-in `ask_toby` and `end_call` tool support.
 - **Multi-key rotation pool (`pickup keys`)** — configure `GEMINI_API_KEYS` as a
   comma-separated list; on HTTP 429 / `RESOURCE_EXHAUSTED`, `pickup` marks the key
@@ -66,7 +66,7 @@ chmod 600 ~/.config/pickup/env
 
 - [**`docs/SETUP.md`**](docs/SETUP.md) — full fresh-Mac setup (venv, CallBridge virtual audio drivers, Phone.app routing, config & env, `Pickup.app` build, `pickup doctor`)
 - [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — system design, Gemini Live vs classic pipeline, pickup-only lifecycle, tools (`ask_toby`, `end_call`), single-file `call.wav` call logs, key ring, and `Pickup.app`
-- [**`docs/PROVIDERS.md`**](docs/PROVIDERS.md) — Gemini Live setup, voice `Jori`, key-ring rotation & expiry semantics, and examples for any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, NVIDIA NIM, Hermes)
+- [**`docs/PROVIDERS.md`**](docs/PROVIDERS.md) — Gemini Live setup, voice `Rami`, key-ring rotation & expiry semantics, and examples for any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, NVIDIA NIM, Hermes)
 - [**`docs/ROADMAP.md`**](docs/ROADMAP.md) & [**`docs/PROGRESS.md`**](docs/PROGRESS.md) — roadmap and development log
 
 ## CLI overview

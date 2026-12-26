@@ -594,22 +594,22 @@ class TestTaskBriefMaleVoiceAndCallLog(unittest.TestCase):
         from pickup.tts import TTS_SPECS
 
         cfg = Config()
-        self.assertEqual(cfg.live.voice, "Jori")
-        self.assertEqual(cfg.live.duplex_voice, "Jori")
+        self.assertEqual(cfg.live.voice, "Rami")
+        self.assertEqual(cfg.live.duplex_voice, "Rami")
         self.assertEqual(cfg.tts.voice, "en-IN-PrabhatNeural")
         self.assertEqual(cfg.tts.voice_hi, "hi-IN-MadhurNeural")
         self.assertEqual(TTS_SPECS["edge"].default_voice, "en-IN-PrabhatNeural")
         self.assertEqual(TTS_SPECS["edge"].default_voice_hi, "hi-IN-MadhurNeural")
-        self.assertEqual(TTS_SPECS["gemini_live_1"].default_voice, "Jori")
-        self.assertEqual(TTS_SPECS["gemini_live_duplex_1"].default_voice, "Jori")
+        self.assertEqual(TTS_SPECS["gemini_live_1"].default_voice, "Rami")
+        self.assertEqual(TTS_SPECS["gemini_live_duplex_1"].default_voice, "Rami")
 
         bidi = _bidi_setup_payload(cfg, "models/gemini-live-1")
         self.assertEqual(
             bidi["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-            "Jori",
+            "Rami",
         )
         duplex = _interactions_create_payload(cfg, "gemini-live-duplex-1")
-        self.assertEqual(duplex["generation_config"]["speech_config"][0]["voice"], "Jori")
+        self.assertEqual(duplex["generation_config"]["speech_config"][0]["voice"], "Rami")
 
     def test_session_binding_priority_and_env(self):
         from pickup.live import resolve_toby_session_id
@@ -727,7 +727,7 @@ class TestTaskBriefMaleVoiceAndCallLog(unittest.TestCase):
             meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["number"], "+919876543210")
             self.assertEqual(meta["session_id"], "local-thread-demo")
-            self.assertEqual(meta["voice"], "Jori")
+            self.assertEqual(meta["voice"], "Rami")
             self.assertIn("pet-friendly", meta["task"])
             self.assertEqual(meta["end_reason"], "go_away")
             self.assertEqual(meta["turn_count"], 1)

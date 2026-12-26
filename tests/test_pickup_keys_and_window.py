@@ -1,4 +1,4 @@
-"""Tests for pickup-only activation/recording, Gemini key-ring rotation, voice Jori, and CLI keys.
+"""Tests for pickup-only activation/recording, Gemini key-ring rotation, voice Rami, and CLI keys.
 
 100% offline — all WebSockets, audio devices, and Phone.app states are mocked.
 """
@@ -389,21 +389,21 @@ class TestKeyRingAndRotation(unittest.TestCase):
                         os.environ[k] = v
 
 
-class TestVoiceJoriAndOpenAiCompat(unittest.TestCase):
-    def test_jori_voice_everywhere_and_keyless_openai_compat(self):
+class TestVoiceRamiAndOpenAiCompat(unittest.TestCase):
+    def test_rami_voice_everywhere_and_keyless_openai_compat(self):
         cfg = Config()
-        self.assertEqual(cfg.live.voice, "Jori")
-        self.assertEqual(cfg.live.duplex_voice, "Jori")
-        self.assertEqual(TTS_SPECS["gemini_live_1"].default_voice, "Jori")
-        self.assertEqual(TTS_SPECS["gemini_live_duplex_1"].default_voice, "Jori")
+        self.assertEqual(cfg.live.voice, "Rami")
+        self.assertEqual(cfg.live.duplex_voice, "Rami")
+        self.assertEqual(TTS_SPECS["gemini_live_1"].default_voice, "Rami")
+        self.assertEqual(TTS_SPECS["gemini_live_duplex_1"].default_voice, "Rami")
 
         bidi = _bidi_setup_payload(cfg, "models/gemini-live-1")
         self.assertEqual(
             bidi["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-            "Jori",
+            "Rami",
         )
         duplex = _interactions_create_payload(cfg, "gemini-live-duplex-1")
-        self.assertEqual(duplex["generation_config"]["speech_config"][0]["voice"], "Jori")
+        self.assertEqual(duplex["generation_config"]["speech_config"][0]["voice"], "Rami")
 
         # Keyless local OpenAI-compatible endpoint (e.g. Ollama)
         cfg.llm.backend = "openai_compat"

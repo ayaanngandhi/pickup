@@ -101,12 +101,12 @@ chmod 600 ~/.config/pickup/env
 
 Key config sections in `~/.config/pickup/config.toml`:
 - `[audio]` — `input_device`, `output_device`, `in_rate` (16000), `out_rate` (24000).
-- `[live]` — `voice = "Jori"`, `duplex_voice = "Jori"`, `key_state_file`, `toby_url`, `toby_model`.
+- `[live]` — `voice = "Rami"`, `duplex_voice = "Rami"`, `key_state_file`, `toby_url`, `toby_model`.
 - `[llm]` & `[tts]` — set both to `"gemini_live_1"` (or `"gemini_live_duplex_1"`) for Gemini Live S2S, or set `[llm] backend = "openai_compat"` + `[tts] backend = "edge"` for the classic pipeline. See [`docs/PROVIDERS.md`](PROVIDERS.md).
 - `[calllog]` — `local_dir` (default `~/Library/Logs/pickup/calls`), optional `dir` or `nas_url` for SMB archival.
 
 Every config option can also be overridden at runtime with `PICKUP_<SECTION>_<KEY>`
-(for example `PICKUP_LIVE_VOICE=Jori` or `PICKUP_CALL_MAX_SECONDS=180`).
+(for example `PICKUP_LIVE_VOICE=Rami` or `PICKUP_CALL_MAX_SECONDS=180`).
 
 ---
 
