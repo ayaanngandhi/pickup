@@ -1493,5 +1493,411 @@ class TestSingleCallWavTimeline(unittest.TestCase):
             self.assertEqual(len(mix2), 0)
 
 
+class TestDuplexBargeIn(unittest.TestCase):
+    @staticmethod
+    def _pcm_b64(amp: float, samples: int = 2400) -> str:
+        import base64
+
+        pcm = (np.full(samples, amp, dtype=np.float32) * 32767.0).astype("<i2").tobytes()
+        return base64.b64encode(pcm).decode("ascii")
+
+    def test_duplex_barge_in_clears_playback_suppresses_reply_and_resumes_next_turn(self):
+        import asyncio
+        import threading
+        import time as _time
+        from pickup.audio import AudioIO
+        from pickup.live import GeminiLiveSession, LIVE_IN_RATE, LIVE_OUT_RATE
+
+        class _PacedBargeInAudio(AudioIO):
+            def __init__(self):
+                self.in_rate = LIVE_IN_RATE
+                self.out_rate = LIVE_OUT_RATE
+                self.spoken: list[np.ndarray] = []
+                self.caller_speak = threading.Event()
+                self.barge_chunks_fed = 0
+                self.barge_done = threading.Event()
+                self._closed = False
+
+            def start(self) -> None:
+                pass
+
+            def read(self, frames: int) -> np.ndarray:
+                _time.sleep(0.015)
+                if self.caller_speak.is_set() and self.barge_chunks_fed < 6:
+                    self.barge_chunks_fed += 1
+                    if self.barge_chunks_fed >= 6:
+                        self.barge_done.set()
+                    return np.full(frames, 0.25, dtype=np.float32)
+                return np.zeros(frames, dtype=np.float32)
+
+            def write(self, samples: np.ndarray) -> None:
+                self.spoken.append(samples.copy())
+                # Simulate real playback duration so queued chunks stay pending
+                _time.sleep(0.04)
+
+            def close(self) -> None:
+                self._closed = True
+
+        audio = _PacedBargeInAudio()
+        reply1_initial_b64 = self._pcm_b64(0.15)
+        reply1_late_b64 = self._pcm_b64(0.25)
+        reply2_b64 = self._pcm_b64(0.45)
+
+        class _DuplexBargeInWs:
+            def __init__(self):
+                self.sent: list[dict] = []
+                self.closed = False
+                self._step = 0
+
+            async def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+
+            async def receive_json(self) -> dict | None:
+                self._step += 1
+                if self._step == 1:
+                    return {"event_type": "interaction.created", "interaction_id": "dup_barge"}
+                if self._step == 2:
+                    return {"event_type": "output.audio.start", "stream_id": "out_1"}
+                if 3 <= self._step <= 10:
+                    # Burst of 8 chunks for reply 1 (~800ms queued ahead of real time)
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": reply1_initial_b64}
+                if self._step == 11:
+                    # Caller starts talking mid-reply
+                    audio.caller_speak.set()
+                    while not audio.barge_done.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.05)
+                    # Late chunks from interrupted reply 1 must be suppressed
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": reply1_late_b64}
+                if self._step == 12:
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": reply1_late_b64}
+                if self._step == 13:
+                    # Caller turn completes -> boundary unsuppresses next reply
+                    return {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "user"}
+                if self._step == 14:
+                    return {"event_type": "output.transcript.delta", "transcript_id": "u1", "text": "Wait, hold on"}
+                if self._step == 15:
+                    return {"event_type": "output.transcript.stop", "transcript_id": "u1"}
+                if self._step == 16:
+                    return {"event_type": "output.audio.start", "stream_id": "out_2"}
+                if self._step == 17:
+                    return {"event_type": "output.audio.append", "stream_id": "out_2", "data": reply2_b64}
+                if self._step == 18:
+                    return {"event_type": "output.transcript.start", "transcript_id": "m2", "source": "model"}
+                if self._step == 19:
+                    return {"event_type": "output.transcript.delta", "transcript_id": "m2", "text": "Sure, go ahead."}
+                if self._step == 20:
+                    return {"event_type": "output.transcript.stop", "transcript_id": "m2"}
+                if self._step == 21:
+                    await asyncio.sleep(0.1)
+                    return {"event_type": "interaction.completed"}
+                return None
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_ws = _DuplexBargeInWs()
+        cfg = Config()
+        cfg.tts.backend = "gemini_live_duplex_1"
+        cfg.call.max_seconds = 10.0
+        cfg.call.idle_hangup_s = 10.0
+        cfg.vad.energy = 0.004
+        cfg.live.duplex_barge_in = True
+        cfg.live.duplex_barge_in_min_s = 0.18
+
+        prev = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        try:
+            sess = GeminiLiveSession(
+                cfg,
+                "gemini_live_duplex_1",
+                audio,
+                ws_factory=lambda proto, key: fake_ws,
+            )
+            res = sess.run(greeting="Hi there.")
+        finally:
+            if prev is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prev
+
+        self.assertTrue(res.setup_ok)
+        # Classify played chunks by amplitude: 0.15 (reply 1 initial), 0.25 (reply 1 late), 0.45 (reply 2)
+        means = [float(np.mean(c)) for c in audio.spoken]
+        reply1_initial_played = [m for m in means if 0.10 <= m <= 0.20]
+        reply1_late_played = [m for m in means if 0.21 <= m <= 0.32]
+        reply2_played = [m for m in means if 0.40 <= m <= 0.50]
+
+        # Playback cleared mid-reply: fewer than all 8 initial chunks played
+        self.assertGreater(len(reply1_initial_played), 0)
+        self.assertLess(len(reply1_initial_played), 8)
+        # Remaining chunks of interrupted reply were suppressed (never enqueued)
+        self.assertEqual(len(reply1_late_played), 0)
+        # Next reply after caller turn boundary played cleanly
+        self.assertEqual(len(reply2_played), 1)
+        # No unsupported per-reply cancel event sent; caller audio kept streaming via input.audio.append
+        sent_types = [m.get("event_type") for m in fake_ws.sent]
+        self.assertIn("input.audio.append", sent_types)
+        self.assertNotIn("interaction.cancel", sent_types)
+        self.assertNotIn("input.audio.stop", sent_types)
+
+    def test_duplex_quiet_caller_and_short_backchannel_do_not_cut_off_bot(self):
+        import asyncio
+        import time as _time
+        from pickup.audio import AudioIO
+        from pickup.live import GeminiLiveSession, LIVE_IN_RATE, LIVE_OUT_RATE
+
+        class _QuietAndClickAudio(AudioIO):
+            def __init__(self):
+                self.in_rate = LIVE_IN_RATE
+                self.out_rate = LIVE_OUT_RATE
+                self.spoken: list[np.ndarray] = []
+                self._n = 0
+
+            def start(self) -> None:
+                pass
+
+            def read(self, frames: int) -> np.ndarray:
+                _time.sleep(0.02)
+                self._n += 1
+                # One short 60ms click/backchannel (< 200ms threshold), otherwise quiet noise below vad.energy
+                if self._n == 3:
+                    return np.full(frames, 0.2, dtype=np.float32)
+                return np.full(frames, 0.001, dtype=np.float32)
+
+            def write(self, samples: np.ndarray) -> None:
+                self.spoken.append(samples.copy())
+                _time.sleep(0.03)
+
+            def close(self) -> None:
+                pass
+
+        audio = _QuietAndClickAudio()
+        chunk_b64 = self._pcm_b64(0.15)
+
+        class _SixChunkWs:
+            def __init__(self):
+                self.sent = []
+                self._step = 0
+
+            async def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+
+            async def receive_json(self) -> dict | None:
+                self._step += 1
+                if self._step == 1:
+                    return {"event_type": "interaction.created", "interaction_id": "dup_quiet"}
+                if 2 <= self._step <= 7:
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": chunk_b64}
+                if self._step == 8:
+                    await asyncio.sleep(0.30)
+                    return {"event_type": "interaction.completed"}
+                return None
+
+            async def close(self) -> None:
+                pass
+
+        cfg = Config()
+        cfg.tts.backend = "gemini_live_duplex_1"
+        cfg.call.max_seconds = 10.0
+        cfg.call.idle_hangup_s = 10.0
+        cfg.vad.energy = 0.004
+        cfg.live.duplex_barge_in = True
+        cfg.live.duplex_barge_in_min_s = 0.20
+
+        prev = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        try:
+            sess = GeminiLiveSession(
+                cfg,
+                "gemini_live_duplex_1",
+                audio,
+                ws_factory=lambda proto, key: _SixChunkWs(),
+            )
+            sess.run(greeting="Hi.")
+        finally:
+            if prev is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prev
+
+        # All 6 bot chunks played without false barge-in
+        self.assertEqual(len(audio.spoken), 6)
+
+    def test_duplex_barge_in_off_when_playback_idle_and_output_interrupted_handled(self):
+        import asyncio
+        import time as _time
+        from pickup.audio import AudioIO
+        from pickup.live import GeminiLiveSession, LIVE_IN_RATE, LIVE_OUT_RATE
+
+        class _LoudThenQuietAudio(AudioIO):
+            def __init__(self):
+                self.in_rate = LIVE_IN_RATE
+                self.out_rate = LIVE_OUT_RATE
+                self.spoken: list[np.ndarray] = []
+                self._n = 0
+
+            def start(self) -> None:
+                pass
+
+            def read(self, frames: int) -> np.ndarray:
+                _time.sleep(0.015)
+                self._n += 1
+                # Loud caller speech during initial idle window, then silence
+                if self._n <= 8:
+                    return np.full(frames, 0.3, dtype=np.float32)
+                return np.zeros(frames, dtype=np.float32)
+
+            def write(self, samples: np.ndarray) -> None:
+                self.spoken.append(samples.copy())
+                _time.sleep(0.03)
+
+            def close(self) -> None:
+                pass
+
+        audio = _LoudThenQuietAudio()
+        chunk_b64 = self._pcm_b64(0.15)
+        after_int_b64 = self._pcm_b64(0.45)
+
+        class _IdleThenInterruptWs:
+            def __init__(self):
+                self.sent = []
+                self._step = 0
+
+            async def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+
+            async def receive_json(self) -> dict | None:
+                self._step += 1
+                if self._step == 1:
+                    return {"event_type": "interaction.created", "interaction_id": "dup_idle"}
+                if self._step == 2:
+                    # Wait while caller speaks during idle playback -> must NOT arm suppression
+                    await asyncio.sleep(0.20)
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": chunk_b64}
+                if 3 <= self._step <= 6:
+                    return {"event_type": "output.audio.append", "stream_id": "out_1", "data": chunk_b64}
+                if self._step == 7:
+                    # Documented Interactions API server interrupt event clears queued playback
+                    return {"event_type": "output.interrupted"}
+                if self._step == 8:
+                    return {"event_type": "output.audio.append", "stream_id": "out_2", "data": after_int_b64}
+                if self._step == 9:
+                    await asyncio.sleep(0.10)
+                    return {"event_type": "interaction.completed"}
+                return None
+
+            async def close(self) -> None:
+                pass
+
+        cfg = Config()
+        cfg.tts.backend = "gemini_live_duplex_1"
+        cfg.call.max_seconds = 10.0
+        cfg.call.idle_hangup_s = 10.0
+
+        prev = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        try:
+            sess = GeminiLiveSession(
+                cfg,
+                "gemini_live_duplex_1",
+                audio,
+                ws_factory=lambda proto, key: _IdleThenInterruptWs(),
+            )
+            sess.run(greeting="Hi.")
+        finally:
+            if prev is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prev
+
+        means = [float(np.mean(c)) for c in audio.spoken]
+        # Bot audio after idle caller speech was NOT suppressed, and output.interrupted cleared the burst
+        self.assertGreater(len([m for m in means if 0.10 <= m <= 0.20]), 0)
+        self.assertLess(len([m for m in means if 0.10 <= m <= 0.20]), 5)
+        self.assertEqual(len([m for m in means if 0.40 <= m <= 0.50]), 1)
+
+    def test_bidi_path_untouched_by_duplex_barge_in(self):
+        import asyncio
+        import time as _time
+        from pickup.audio import AudioIO
+        from pickup.live import GeminiLiveSession, LIVE_IN_RATE, LIVE_OUT_RATE
+
+        class _LoudCallerAudio(AudioIO):
+            def __init__(self):
+                self.in_rate = LIVE_IN_RATE
+                self.out_rate = LIVE_OUT_RATE
+                self.spoken: list[np.ndarray] = []
+
+            def start(self) -> None:
+                pass
+
+            def read(self, frames: int) -> np.ndarray:
+                _time.sleep(0.015)
+                return np.full(frames, 0.3, dtype=np.float32)
+
+            def write(self, samples: np.ndarray) -> None:
+                self.spoken.append(samples.copy())
+                _time.sleep(0.025)
+
+            def close(self) -> None:
+                pass
+
+        audio = _LoudCallerAudio()
+        chunk_b64 = self._pcm_b64(0.15)
+
+        class _BidiWs:
+            def __init__(self):
+                self.sent = []
+                self._step = 0
+
+            async def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+
+            async def receive_json(self) -> dict | None:
+                self._step += 1
+                if self._step == 1:
+                    return {"setupComplete": {}}
+                if 2 <= self._step <= 6:
+                    return {
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": chunk_b64}}]
+                            }
+                        }
+                    }
+                if self._step == 7:
+                    await asyncio.sleep(0.25)
+                    return {"goAway": {"timeLeft": "0s"}}
+                return None
+
+            async def close(self) -> None:
+                pass
+
+        cfg = Config()
+        cfg.llm.backend = "gemini_live_1"
+        cfg.call.max_seconds = 10.0
+        cfg.call.idle_hangup_s = 10.0
+
+        prev = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        try:
+            sess = GeminiLiveSession(
+                cfg,
+                "gemini_live_1",
+                audio,
+                ws_factory=lambda proto, key: _BidiWs(),
+            )
+            sess.run(greeting="Hi.")
+        finally:
+            if prev is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prev
+
+        # Bidi relies solely on serverContent.interrupted; all 5 chunks play despite loud caller audio
+        self.assertEqual(len(audio.spoken), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

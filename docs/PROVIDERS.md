@@ -38,6 +38,36 @@ duplex_voice = "Rami"    # used by gemini_live_duplex_1 (Interactions Live)
 language = "en-US"
 ```
 
+### Duplex barge-in (`gemini_live_duplex_1`)
+
+Unlike `gemini_live_1` (`BidiGenerateContent`), which emits `serverContent.interrupted`
+(or `output.interrupted` on Live Interactions) when the caller interrupts, Google's
+official `gemini-live-duplex-1` documentation specifies that:
+
+- `gemini-live-duplex-1` **intentionally omits `output.interrupted`** and does not
+  support manual VAD (`vad_mode: "manual"`), custom VAD knobs, or a per-reply cancel
+  event (`interaction.cancel` terminates the entire session; `input.audio.stop`
+  stalls inference).
+- It streams 24 kHz output audio faster than real time (~2–3 s lead), so queued
+  local playback buffers will otherwise keep playing the old reply even after the
+  model has heard the caller.
+
+To match `gemini_live_1`'s crisp barge-in on phone calls, `pickup/live.py` handles
+`output.interrupted` if ever emitted **and** runs a client-side barge-in fallback in
+the duplex branch (active only while bot audio is playing):
+
+```toml
+[live]
+duplex_barge_in = true           # client-side barge-in for gemini_live_duplex_1
+duplex_barge_in_energy = 0.0     # RMS threshold; 0.0 reuses [vad].energy (0.004)
+duplex_barge_in_min_s = 0.2      # consecutive voiced caller speech (s) before cutting
+```
+
+When triggered during bot playback, `pickup` immediately clears the playback queue
+and suppresses remaining `output.audio.append` chunks of the interrupted reply until
+the next stream/transcript/turn boundary, while continuously streaming the caller's
+speech via `input.audio.append` so the model answers it next.
+
 ### Multi-key rotation pool (`GEMINI_API_KEYS`)
 
 Free and low-tier Gemini API keys have daily request limits (RPD) and per-minute

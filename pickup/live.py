@@ -54,6 +54,8 @@ INTERACTIONS_LIVE_WS_URL = (
 LIVE_IN_RATE = 16000
 LIVE_OUT_RATE = 24000
 DEFAULT_CHUNK_MS = 60
+DUPLEX_BARGE_IN_MIN_S = 0.2
+DUPLEX_SUPPRESS_GAP_S = 0.8
 END_CALL_MAX_WAIT_S = 12.0
 END_CALL_DRAIN_MAX_S = END_CALL_MAX_WAIT_S
 END_CALL_QUIET_FALLBACK_S = 1.0
@@ -413,13 +415,25 @@ class _PlaybackWorker:
                     dropped += 1
             except queue.Empty:
                 break
-        if dropped:
-            now = time.monotonic()
-            with self._lock:
+        now = time.monotonic()
+        with self._lock:
+            if dropped:
                 self._pending = max(0, self._pending - dropped)
                 if self._pending == 0:
                     self._last_idle_at = now
                     self._idle_evt.set()
+            self._last_write_done_at = None
+            self._last_chunk_dur_s = 0.0
+
+    def is_playing(self) -> bool:
+        """Return True while audio is queued, being written, or still playing out."""
+        now = time.monotonic()
+        with self._lock:
+            if self._pending > 0:
+                return True
+            if self._last_write_done_at is not None and self._last_chunk_dur_s > 0.0:
+                return (now - self._last_write_done_at) < self._last_chunk_dur_s
+            return False
 
     def drain_state(self) -> tuple[bool, float, float | None, float]:
         """Return (is_idle, last_chunk_dur_s, last_write_done_at, last_idle_at)."""
@@ -676,6 +690,11 @@ class GeminiLiveSession:
         end_claimed = [False]
         rotate_reason: list[str] = [""]
         ws_send_lock = asyncio.Lock()
+        # Duplex client-side barge-in state (gemini-live-duplex-1 intentionally omits output.interrupted)
+        duplex_suppress_audio = [False]
+        duplex_suppress_stream_id = [""]
+        duplex_current_stream_id = [""]
+        duplex_last_audio_at = [0.0]
 
         async def send_json(obj: dict[str, Any]) -> None:
             async with ws_send_lock:
@@ -821,11 +840,30 @@ class GeminiLiveSession:
             cap_thread.start()
 
             async def sender_loop() -> None:
-                vad_thresh = getattr(self.cfg.vad, "energy", 0.004)
+                vad_thresh = float(getattr(self.cfg.vad, "energy", 0.004) or 0.004)
+                barge_in_enabled = (
+                    self.protocol == "interactions"
+                    and bool(getattr(self.cfg.live, "duplex_barge_in", True))
+                )
+                barge_in_thresh = (
+                    float(getattr(self.cfg.live, "duplex_barge_in_energy", 0.0) or 0.0)
+                    or vad_thresh
+                )
+                barge_in_min_s = max(
+                    0.0,
+                    float(
+                        getattr(self.cfg.live, "duplex_barge_in_min_s", DUPLEX_BARGE_IN_MIN_S)
+                        or DUPLEX_BARGE_IN_MIN_S
+                    ),
+                )
+                barge_in_voiced_s = 0.0
+                in_rate = float(self.audio.in_rate or LIVE_IN_RATE)
+
                 while not stop_evt.is_set():
                     try:
                         chunk = await asyncio.wait_for(in_q.get(), timeout=0.2)
                     except asyncio.TimeoutError:
+                        barge_in_voiced_s = 0.0
                         # For duplex-1, keep feeding silence if capture is momentarily dry
                         if self.protocol == "interactions" and not stop_evt.is_set():
                             silent = np.zeros(int(LIVE_IN_RATE * 0.1), dtype=np.float32)
@@ -838,6 +876,31 @@ class GeminiLiveSession:
                         level = float(np.sqrt(np.mean(chunk * chunk)))
                         if level >= vad_thresh:
                             last_activity[0] = time.monotonic()
+                        if barge_in_enabled:
+                            if (
+                                playback.is_playing()
+                                and not duplex_suppress_audio[0]
+                                and end_call_requested_at[0] is None
+                            ):
+                                if level >= barge_in_thresh:
+                                    barge_in_voiced_s += float(chunk.size) / in_rate
+                                    if barge_in_voiced_s >= barge_in_min_s:
+                                        playback.clear()
+                                        duplex_suppress_audio[0] = True
+                                        duplex_suppress_stream_id[0] = duplex_current_stream_id[0]
+                                        log.info(
+                                            "duplex barge-in: caller speech during bot playback "
+                                            "(rms=%.4f >= %.4f, voiced=%.2fs); cleared playback "
+                                            "and suppressing current reply",
+                                            level,
+                                            barge_in_thresh,
+                                            barge_in_voiced_s,
+                                        )
+                                        barge_in_voiced_s = 0.0
+                                else:
+                                    barge_in_voiced_s = 0.0
+                            else:
+                                barge_in_voiced_s = 0.0
                     b64 = float32_to_pcm16_b64(chunk, self.audio.in_rate)
                     if self.protocol == "interactions":
                         await send_json({"event_type": "input.audio.append", "data": b64})
@@ -1008,10 +1071,38 @@ class GeminiLiveSession:
                             log.error("Gemini Live Duplex error: %s", result.error)
                             stop_evt.set()
                             break
+                        elif et == "output.audio.start":
+                            sid = str(data.get("stream_id") or "")
+                            if sid:
+                                duplex_current_stream_id[0] = sid
+                            if duplex_suppress_audio[0]:
+                                duplex_suppress_audio[0] = False
+                                duplex_suppress_stream_id[0] = ""
                         elif et == "output.audio.append":
                             b64 = data.get("data") or ""
                             if b64:
                                 now_audio = time.monotonic()
+                                sid = str(data.get("stream_id") or "")
+                                prev_audio_at = duplex_last_audio_at[0]
+                                duplex_last_audio_at[0] = now_audio
+                                if duplex_suppress_audio[0]:
+                                    new_stream = bool(
+                                        sid
+                                        and duplex_suppress_stream_id[0]
+                                        and sid != duplex_suppress_stream_id[0]
+                                    )
+                                    audio_gap = (
+                                        prev_audio_at > 0.0
+                                        and (now_audio - prev_audio_at) >= DUPLEX_SUPPRESS_GAP_S
+                                    )
+                                    if new_stream or audio_gap:
+                                        duplex_suppress_audio[0] = False
+                                        duplex_suppress_stream_id[0] = ""
+                                    else:
+                                        last_activity[0] = now_audio
+                                        continue
+                                if sid:
+                                    duplex_current_stream_id[0] = sid
                                 last_activity[0] = now_audio
                                 last_model_output[0] = now_audio
                                 if end_call_requested_at[0] is not None:
@@ -1024,13 +1115,18 @@ class GeminiLiveSession:
                                     self.call_logger.add_bot_audio(samples, self.audio.out_rate)
                                 if not stop_evt.is_set():
                                     playback.enqueue(samples)
-                        elif et in ("output.audio.cancel", "output.audio.interrupted"):
+                        elif et in ("output.interrupted", "output.audio.cancel", "output.audio.interrupted"):
                             playback.clear()
+                            duplex_suppress_audio[0] = False
+                            duplex_suppress_stream_id[0] = ""
                             last_activity[0] = time.monotonic()
                         elif et == "output.transcript.start":
                             tid = str(data.get("transcript_id") or "")
                             src = str(data.get("source") or "model")
                             duplex_tr[tid] = (src, [])
+                            if src != "user" and duplex_suppress_audio[0]:
+                                duplex_suppress_audio[0] = False
+                                duplex_suppress_stream_id[0] = ""
                         elif et == "output.transcript.delta":
                             tid = str(data.get("transcript_id") or "")
                             txt = str(data.get("text") or data.get("delta") or "")
@@ -1043,6 +1139,9 @@ class GeminiLiveSession:
                         elif et == "output.transcript.stop":
                             tid = str(data.get("transcript_id") or "")
                             entry = duplex_tr.pop(tid, None)
+                            if duplex_suppress_audio[0]:
+                                duplex_suppress_audio[0] = False
+                                duplex_suppress_stream_id[0] = ""
                             if entry:
                                 src, parts = entry
                                 text = "".join(parts).strip()
@@ -1061,9 +1160,19 @@ class GeminiLiveSession:
                                         pending_caller.clear()
                                         record_turn(c_text, text)
                         elif et in _DUPLEX_TURN_DONE_EVENTS:
+                            duplex_suppress_audio[0] = False
+                            duplex_suppress_stream_id[0] = ""
                             last_activity[0] = time.monotonic()
                             if end_call_requested_at[0] is not None:
                                 turn_done_after_end_call[0] = True
+                        elif et == "interaction.status_update":
+                            status = str(data.get("status") or "").strip().lower()
+                            if status == "idle":
+                                duplex_suppress_audio[0] = False
+                                duplex_suppress_stream_id[0] = ""
+                                last_activity[0] = time.monotonic()
+                                if end_call_requested_at[0] is not None:
+                                    turn_done_after_end_call[0] = True
                         elif et == "function_call":
                             call_id = str(data.get("call_id") or data.get("id") or "")
                             name = str(data.get("name") or "")

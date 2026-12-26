@@ -76,6 +76,9 @@ default_session_id = "pickup-live"
 enable_toby_tool = true
 phone_poll_s = 1.0
 silence_hangup_s = 0.0             # 0 falls back to call.idle_hangup_s
+duplex_barge_in = true             # client-side barge-in for gemini-live-duplex-1
+duplex_barge_in_energy = 0.0       # RMS threshold; 0.0 reuses [vad].energy
+duplex_barge_in_min_s = 0.2        # consecutive voiced caller speech (s) before cutting
 
 [calllog]
 enabled = true

@@ -77,7 +77,18 @@ Selected when `tts.backend` or `llm.backend` is `gemini_live_1` or
   16 kHz PCM16 input, 24 kHz PCM16 output, input/output transcriptions, barge-in
   interruption handling, and function calling (`ask_toby`, `end_call`).
 - **`gemini_live_duplex_1`** (`gemini-live-duplex-1`, Live Interactions WebSocket):
-  true full-duplex continuous streaming with async function calling.
+  true full-duplex continuous streaming with async function calling. Because
+  `gemini-live-duplex-1` streams 24 kHz audio faster than real time (~2–3 s lead)
+  and intentionally omits server-side `output.interrupted` events (and does not
+  support manual VAD or per-reply cancel events), `GeminiLiveSession` runs a
+  client-side barge-in detector in the duplex branch: when caller RMS speech
+  exceeds `live.duplex_barge_in_energy` (default: `vad.energy`) for at least
+  `live.duplex_barge_in_min_s` (default `0.2 s`) while bot playback is active,
+  `pickup` clears `_PlaybackWorker` immediately and suppresses remaining
+  `output.audio.append` chunks from that interrupted reply until the next
+  stream/transcript/turn boundary (while continuing to stream `input.audio.append`
+  so the model hears and answers the caller next). Barge-in is disabled when
+  playback is idle, and the `gemini_live_1` (bidi) path is unaffected.
 - Default voice for both protocols is **`Rami`** (`live.voice` / `live.duplex_voice`).
 
 ### 2. Classic pipeline (STT → LLM → TTS)

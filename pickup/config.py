@@ -123,6 +123,9 @@ class LiveConfig:
     enable_toby_tool: bool = True
     phone_poll_s: float = 1.0
     silence_hangup_s: float = 0.0  # 0 falls back to call.idle_hangup_s
+    duplex_barge_in: bool = True  # client-side barge-in for gemini-live-duplex-1 (omits output.interrupted)
+    duplex_barge_in_energy: float = 0.0  # RMS threshold; 0.0 reuses vad.energy
+    duplex_barge_in_min_s: float = 0.2  # consecutive caller speech (s) required to interrupt bot playback
 
 
 @dataclass
